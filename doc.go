@@ -122,6 +122,16 @@
 // person, and always in an edit, and the bridge then writes the Name. The test mark of a test message is the first of
 // its Notices. A [LayoutLink]'s Url may be an IRI.
 //
+// [Layout.Order] names the four movable blocks of the message in the order of the Route's message layout, each once:
+// [LayoutBlockLayoutBlockFields], [LayoutBlockLayoutBlockText] (Summary and Description), [LayoutBlockLayoutBlockLabels]
+// and [LayoutBlockLayoutBlockAlerts]. A block that the Route hides keeps its place in Order and is empty in the Layout:
+// empty Fields or Labels, an empty Summary and Description, or a nil Alerts. A bridge that renders Layout natively
+// follows Order, skipping an empty block; one that ignores Order keeps its own order. The title with the status, the
+// notices, the people, the buttons and the links are not in Order: they never move. Order is nil when Muster sends
+// none, and a Layout without it, from an earlier version of Muster, is in the order fields, text, labels, alerts. An
+// Order that names another block, or not each of the four once, does not match the specification, so the Layout is
+// dropped as above and the Messenger never sees that Order.
+//
 // # Mentions
 //
 // [ReplaceMentions] and [Bridge.ReplaceMentions] turn the Mention markers of a body into what the bridge's messenger

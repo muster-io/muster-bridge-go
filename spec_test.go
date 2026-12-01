@@ -205,6 +205,11 @@ func TestRequestsAndAnswersMatchSpec(t *testing.T) {
 		{name: "201 layout dropped", op: opPostMessage, method: http.MethodPost, path: post,
 			body: withLayout(postBody, `{"number":"x"}`), status: 201,
 			invalid: true},
+		{name: "201 layout with order", op: opPostMessage, method: http.MethodPost, path: post,
+			body: withLayout(postBody, withOrder(layoutJSON, `["alerts","fields","text","labels"]`)), status: 201},
+		{name: "201 layout with an unknown block dropped", op: opPostMessage, method: http.MethodPost, path: post,
+			body: withLayout(postBody, withOrder(layoutJSON, `["alerts","fields","text","notes"]`)), status: 201,
+			invalid: true},
 		{name: "400 limit", op: opPostMessage, method: http.MethodPost, path: post, body: long, status: 400},
 		{name: "401", op: opPostMessage, method: http.MethodPost, path: post, body: postBody, token: "wrong",
 			status: 401},
@@ -222,6 +227,11 @@ func TestRequestsAndAnswersMatchSpec(t *testing.T) {
 		{name: "200", op: opEditMessage, method: http.MethodPatch, path: edit, body: editBody, status: 200},
 		{name: "200 layout", op: opEditMessage, method: http.MethodPatch, path: edit,
 			body: withLayout(editBody, layoutJSON), status: 200},
+		{name: "200 layout with order", op: opEditMessage, method: http.MethodPatch, path: edit,
+			body: withLayout(editBody, withOrder(layoutJSON, `["fields","text","labels","alerts"]`)), status: 200},
+		{name: "200 layout with an unknown block dropped", op: opEditMessage, method: http.MethodPatch, path: edit,
+			body: withLayout(editBody, withOrder(layoutJSON, `["fields","text","labels","buttons"]`)), status: 200,
+			invalid: true},
 		{name: "400", op: opEditMessage, method: http.MethodPatch, path: edit, body: `{"status":"x"}`, status: 400,
 			invalid: true},
 		{name: "401", op: opEditMessage, method: http.MethodPatch, path: edit, body: editBody, token: "wrong",
@@ -386,6 +396,66 @@ func TestRequestsAndAnswersMatchSpec(t *testing.T) {
 	for _, op := range operations {
 		if !covered[op.id] {
 			t.Errorf("no exchange of %s", op.id)
+		}
+	}
+}
+
+// The copy of api/bridge.yaml takes a layout's order of the four movable blocks, each once, and refuses any other; the
+// generated LayoutBlock has the same four values.
+func TestLayoutOrderAgainstSpec(t *testing.T) {
+	p := testProtocol(t)
+	var blocks []string
+	for _, v := range p.doc.Components.Schemas["LayoutBlock"].Value.Enum {
+		blocks = append(blocks, v.(string))
+	}
+	generated := []string{string(LayoutBlockLayoutBlockFields), string(LayoutBlockLayoutBlockText),
+		string(LayoutBlockLayoutBlockLabels), string(LayoutBlockLayoutBlockAlerts)}
+	if !slices.Equal(blocks, generated) {
+		t.Fatalf("LayoutBlock is %v in api/bridge.yaml and %v in models.gen.go", blocks, generated)
+	}
+	for _, b := range generated {
+		if !LayoutBlock(b).Valid() {
+			t.Fatalf("%s is not a valid LayoutBlock", b)
+		}
+	}
+	if LayoutBlock("notes").Valid() {
+		t.Fatal("notes is a valid LayoutBlock")
+	}
+	validate := func(op, method, path, body string) error {
+		route := p.routes[op].route
+		r := httptest.NewRequestWithContext(t.Context(), method, path, strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Idempotency-Key", "k1")
+		return openapi3filter.ValidateRequest(t.Context(), &openapi3filter.RequestValidationInput{Request: r,
+			Route: route, PathParams: pathParams(route.Path, r.URL.EscapedPath()),
+			Options: &openapi3filter.Options{AuthenticationFunc: openapi3filter.NoopAuthenticationFunc}})
+	}
+	for _, tc := range []struct {
+		name, order string
+		valid       bool
+	}{
+		{"default", `["fields","text","labels","alerts"]`, true},
+		{"alerts first", `["alerts","fields","text","labels"]`, true},
+		{"unknown block", `["alerts","fields","text","notes"]`, false},
+		{"block of another case", `["Alerts","fields","text","labels"]`, false},
+		{"three blocks", `["alerts","fields","text"]`, false},
+		{"five blocks", `["alerts","fields","text","labels","alerts"]`, false},
+		{"block twice", `["alerts","fields","text","text"]`, false},
+		{"empty", `[]`, false},
+		{"null", `null`, false},
+	} {
+		layout := withOrder(layoutJSON, tc.order)
+		for _, req := range []struct{ op, method, path, body string }{
+			{opPostMessage, http.MethodPost, "/v1/messages", withLayout(postBody, layout)},
+			{opEditMessage, http.MethodPatch, "/v1/messages/m1", withLayout(editBody, layout)},
+		} {
+			err := validate(req.op, req.method, req.path, req.body)
+			if tc.valid && err != nil {
+				t.Errorf("%s %s: the copy refuses it: %v", tc.name, req.op, err)
+			}
+			if !tc.valid && err == nil {
+				t.Errorf("%s %s: the copy takes it", tc.name, req.op)
+			}
 		}
 	}
 }
