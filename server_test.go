@@ -944,9 +944,11 @@ func withOrder(layout, order string) string {
 func TestMessengerReceivesLayoutOrder(t *testing.T) {
 	b, m, _, _ := newTestBridge(t, nil)
 	h := b.Handler()
-	// The Alert list first and the key labels hidden: a hidden block is empty and keeps its place in order.
+	// The Alert list first, the text in the middle and the key labels last both hidden: a hidden block is empty and
+	// keeps its place in order.
 	hidden := strings.Replace(layoutJSON, `"labels":[{"key":"service","value":"api"}]`, `"labels":[]`, 1)
-	layout := withOrder(hidden, `["alerts","fields","text","labels"]`)
+	hidden = strings.Replace(hidden, `"description":"5xx above 5%"`, `"description":""`, 1)
+	layout := withOrder(hidden, `["alerts","text","fields","labels"]`)
 	if rec := do(t, h, http.MethodPost, "/v1/messages", tokenMain, key("k1"), withLayout(postBody, layout)); rec.Code != http.StatusCreated {
 		t.Fatalf("post answered %d: %s", rec.Code, rec.Body)
 	}
@@ -959,7 +961,7 @@ func TestMessengerReceivesLayoutOrder(t *testing.T) {
 	if rec := do(t, h, http.MethodPatch, "/v1/messages/m1", tokenMain, nil, withLayout(editBody, layoutJSON)); rec.Code != http.StatusOK {
 		t.Fatalf("edit without order answered %d: %s", rec.Code, rec.Body)
 	}
-	wantOrder := []LayoutBlock{LayoutBlockLayoutBlockAlerts, LayoutBlockLayoutBlockFields, LayoutBlockLayoutBlockText,
+	wantOrder := []LayoutBlock{LayoutBlockLayoutBlockAlerts, LayoutBlockLayoutBlockText, LayoutBlockLayoutBlockFields,
 		LayoutBlockLayoutBlockLabels}
 	var want Layout
 	if err := json.Unmarshal([]byte(layout), &want); err != nil {
@@ -991,7 +993,8 @@ func TestMessengerReceivesLayoutOrder(t *testing.T) {
 		if got.Order == nil || !slices.Equal(*got.Order, wantOrder) {
 			t.Fatalf("call %d (%s): order = %v, want %v", i, c.method, got.Order, wantOrder)
 		}
-		if !reflect.DeepEqual(*got, want) || len(got.Labels) != 0 {
+		if !reflect.DeepEqual(*got, want) || len(got.Labels) != 0 || got.Summary != "" || got.Description != "" ||
+			len(got.Fields) == 0 || got.Alerts == nil {
 			t.Fatalf("call %d (%s): layout = %+v, want %+v", i, c.method, got, want)
 		}
 	}
