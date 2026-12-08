@@ -293,9 +293,15 @@ func ExampleNewMemoryStore() {
 	// true 201
 }
 
+// ownOrder is the order of the movable blocks that this bridge keeps when Muster sends no order, as a bridge that
+// ignores order does. It is deliberately this example's own order, the text first, and not the protocol's default
+// fields, text, labels, alerts, so that the example shows the two apart.
+var ownOrder = []bridge.LayoutBlock{bridge.LayoutBlockLayoutBlockText, bridge.LayoutBlockLayoutBlockFields,
+	bridge.LayoutBlockLayoutBlockLabels, bridge.LayoutBlockLayoutBlockAlerts}
+
 // renderLayout writes a message as lines of a messenger from layout, the structured content of a Root message or a
 // test message, and from body when Muster sent no layout. Its values are plain text; a messenger that reads markup
-// would escape them here.
+// would escape them here. The movable blocks follow the layout's order, or the bridge's own order without one.
 func renderLayout(in bridge.MessageInput) string {
 	l := in.Layout
 	if l == nil {
@@ -319,28 +325,12 @@ func renderLayout(in bridge.MessageInput) string {
 	// The notices come first: the mark of a test message is the first notice, and a reader must see it before the content.
 	lines = append(lines, l.Notices...)
 	add("Number: %d", l.Number)
-	if l.Summary != "" {
-		lines = append(lines, l.Summary)
+	order := ownOrder
+	if l.Order != nil {
+		order = *l.Order
 	}
-	if l.Description != "" {
-		lines = append(lines, l.Description)
-	}
-	for _, f := range l.Fields {
-		add("%s: %s", f.Name, f.Value)
-	}
-	for _, label := range l.Labels {
-		add("%s=%s", label.Key, label.Value)
-	}
-	if a := l.Alerts; a != nil {
-		values := make([]string, len(a.Values))
-		for i, v := range a.Values {
-			values[i] = v.Value
-		}
-		line := a.Label + ": " + strings.Join(values, ", ")
-		if more := a.Total - len(a.Values); more > 0 {
-			line += fmt.Sprintf(" and %d more", more)
-		}
-		lines = append(lines, line)
+	for _, block := range order {
+		lines = append(lines, renderBlock(l, block)...)
 	}
 	if l.Owner != nil {
 		add("Acknowledged by %s", person(*l.Owner))
@@ -354,21 +344,62 @@ func renderLayout(in bridge.MessageInput) string {
 	return strings.Join(lines, "\n")
 }
 
+// renderBlock writes the lines of one movable block of a layout. A block that the Route hides keeps its place in
+// order and is empty, so it writes none.
+func renderBlock(l *bridge.Layout, block bridge.LayoutBlock) []string {
+	var lines []string
+	switch block {
+	case bridge.LayoutBlockLayoutBlockText:
+		for _, s := range []string{l.Summary, l.Description} {
+			if s != "" {
+				lines = append(lines, s)
+			}
+		}
+	case bridge.LayoutBlockLayoutBlockFields:
+		for _, f := range l.Fields {
+			lines = append(lines, f.Name+": "+f.Value)
+		}
+	case bridge.LayoutBlockLayoutBlockLabels:
+		for _, label := range l.Labels {
+			lines = append(lines, label.Key+"="+label.Value)
+		}
+	case bridge.LayoutBlockLayoutBlockAlerts:
+		if a := l.Alerts; a != nil {
+			values := make([]string, len(a.Values))
+			for i, v := range a.Values {
+				values[i] = v.Value
+			}
+			line := a.Label + ": " + strings.Join(values, ", ")
+			if more := a.Total - len(a.Values); more > 0 {
+				line += fmt.Sprintf(" and %d more", more)
+			}
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
 // A bridge renders either body or layout. Muster sends layout for a Root message and a test message, and a bridge that
 // renders it natively shows the number as a field of its own, the labels as key and value, the Alerts with the count
-// of the ones it does not list, and the Owner as a Mention by the ref of the envelope's mentions.
+// of the ones it does not list, and the Owner as a Mention by the ref of the envelope's mentions. It lays the movable
+// blocks out in the layout's order, in which a block the Route hides keeps its place while it is empty, and keeps its
+// own order when Muster sends none.
 func Example_layout() {
 	n := &notebook{}
 	b := newNotebookBridge(n)
 	defer func() { _ = b.Close(context.Background()) }()
 
+	// The Route shows the Alert list first and hides the text, a block in the middle, and the key labels: each keeps
+	// its place in order, is empty, and writes no line.
+	order := `"order":["alerts","text","fields","labels"],`
+	text := `"summary":"Smoke test","description":"5xx above 5%",`
 	body := `{"channel_id":"alerts","kind":"root","status":"acknowledged","color":"#f57c00","emoji":"x",` +
 		`"title":"#42 HighErrorRate","link":{"url":"https://muster.example.org/alert-groups/42","label":"Open in Muster"},` +
 		`"body":"**#42 HighErrorRate**","buttons":[],"notify":true,` +
 		`"mentions":[{"ref":"a1","external_id":"U1","display_name":"Alice"}],` +
-		`"layout":{"number":42,"title":"HighErrorRate","status":{"key":"acknowledged","word":"Acknowledged"},` +
-		`"summary":"Smoke test","description":"5xx above 5%","fields":[{"name":"Severity","value":"critical"}],` +
-		`"labels":[{"key":"service","value":"api"}],` +
+		`"layout":{"number":42,"title":"HighErrorRate","status":{"key":"acknowledged","word":"Acknowledged"},` + order +
+		`"summary":"","description":"","fields":[{"name":"Severity","value":"critical"}],` +
+		`"labels":[],` +
 		`"alerts":{"label":"pod","total":9,"values":[{"value":"api-1","resolved":false},{"value":"api-2","resolved":false}]},` +
 		`"assignees":[],"owner":{"name":"Alice Smith","ref":"a1"},"notices":["Reopened ×2"],` +
 		`"links":[{"label":"Open in Muster","url":"https://muster.example.org/alert-groups/42"}]}}`
@@ -384,15 +415,31 @@ func Example_layout() {
 	}
 	post("k1", body)
 	fmt.Println(renderLayout(n.messages[0]))
-	n.messages[0].Layout = nil
-	fmt.Println(renderLayout(n.messages[0]))
+
+	// A layout without order, from an earlier version of Muster, which showed every block: the bridge keeps its own
+	// order. Without a layout it renders body.
+	earlier := strings.Replace(body, order, "", 1)
+	earlier = strings.Replace(earlier, `"summary":"","description":"",`, text, 1)
+	earlier = strings.Replace(earlier, `"labels":[]`, `"labels":[{"key":"service","value":"api"}]`, 1)
+	post("k2", earlier)
+	fmt.Println(renderLayout(n.messages[1]))
+	n.messages[1].Layout = nil
+	fmt.Println(renderLayout(n.messages[1]))
 
 	// A test message has the mark of a test as its first notice.
 	test := strings.Replace(body, `"kind":"root"`, `"kind":"test"`, 1)
 	test = strings.Replace(test, `"notices":["Reopened ×2"]`, `"notices":["🧪 Test message","Reopened ×2"]`, 1)
-	post("k2", test)
-	fmt.Println(renderLayout(n.messages[1]))
+	post("k3", test)
+	fmt.Println(renderLayout(n.messages[2]))
 	// Output:
+	// 201
+	// Acknowledged HighErrorRate
+	// Reopened ×2
+	// Number: 42
+	// pod: api-1, api-2 and 7 more
+	// Severity: critical
+	// Acknowledged by @U1
+	// Open in Muster: https://muster.example.org/alert-groups/42
 	// 201
 	// Acknowledged HighErrorRate
 	// Reopened ×2
@@ -410,11 +457,8 @@ func Example_layout() {
 	// 🧪 Test message
 	// Reopened ×2
 	// Number: 42
-	// Smoke test
-	// 5xx above 5%
-	// Severity: critical
-	// service=api
 	// pod: api-1, api-2 and 7 more
+	// Severity: critical
 	// Acknowledged by @U1
 	// Open in Muster: https://muster.example.org/alert-groups/42
 }

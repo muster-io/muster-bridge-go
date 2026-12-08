@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -935,14 +936,98 @@ func TestMessengerReceivesLayout(t *testing.T) {
 	}
 }
 
+// withOrder is a layout with an "order" added.
+func withOrder(layout, order string) string {
+	return strings.TrimSuffix(layout, "}") + `,"order":` + order + "}"
+}
+
+func TestMessengerReceivesLayoutOrder(t *testing.T) {
+	b, m, _, _ := newTestBridge(t, nil)
+	h := b.Handler()
+	// The Alert list first, the text in the middle and the key labels last both hidden: a hidden block is empty and
+	// keeps its place in order.
+	hidden := strings.Replace(layoutJSON, `"labels":[{"key":"service","value":"api"}]`, `"labels":[]`, 1)
+	hidden = strings.Replace(hidden, `"description":"5xx above 5%"`, `"description":""`, 1)
+	layout := withOrder(hidden, `["alerts","text","fields","labels"]`)
+	if rec := do(t, h, http.MethodPost, "/v1/messages", tokenMain, key("k1"), withLayout(postBody, layout)); rec.Code != http.StatusCreated {
+		t.Fatalf("post answered %d: %s", rec.Code, rec.Body)
+	}
+	if rec := do(t, h, http.MethodPatch, "/v1/messages/m1", tokenMain, nil, withLayout(editBody, layout)); rec.Code != http.StatusOK {
+		t.Fatalf("edit answered %d: %s", rec.Code, rec.Body)
+	}
+	if rec := do(t, h, http.MethodPost, "/v1/messages", tokenMain, key("k2"), withLayout(postBody, layoutJSON)); rec.Code != http.StatusCreated {
+		t.Fatalf("post without order answered %d: %s", rec.Code, rec.Body)
+	}
+	if rec := do(t, h, http.MethodPatch, "/v1/messages/m1", tokenMain, nil, withLayout(editBody, layoutJSON)); rec.Code != http.StatusOK {
+		t.Fatalf("edit without order answered %d: %s", rec.Code, rec.Body)
+	}
+	wantOrder := []LayoutBlock{LayoutBlockLayoutBlockAlerts, LayoutBlockLayoutBlockText, LayoutBlockLayoutBlockFields,
+		LayoutBlockLayoutBlockLabels}
+	var want Layout
+	if err := json.Unmarshal([]byte(layout), &want); err != nil {
+		t.Fatal(err)
+	}
+	calls := m.recorded()
+	if len(calls) != 4 {
+		t.Fatalf("the messenger got %d calls, want 4", len(calls))
+	}
+	for i, c := range calls {
+		var got *Layout
+		switch in := c.in.(type) {
+		case MessageInput:
+			got = in.Layout
+		case MessageContent:
+			got = in.Layout
+		default:
+			t.Fatalf("call %d: unexpected input %T", i, c.in)
+		}
+		if got == nil {
+			t.Fatalf("call %d (%s): no layout", i, c.method)
+		}
+		if i >= 2 {
+			if got.Order != nil {
+				t.Fatalf("call %d (%s): order = %v, want nil", i, c.method, *got.Order)
+			}
+			continue
+		}
+		if got.Order == nil || !slices.Equal(*got.Order, wantOrder) {
+			t.Fatalf("call %d (%s): order = %v, want %v", i, c.method, got.Order, wantOrder)
+		}
+		if !reflect.DeepEqual(*got, want) || len(got.Labels) != 0 || got.Summary != "" || got.Description != "" ||
+			len(got.Fields) == 0 || got.Alerts == nil {
+			t.Fatalf("call %d (%s): layout = %+v, want %+v", i, c.method, got, want)
+		}
+	}
+}
+
+// An order that names another block, or not each of the four once, does not match the specification: the layout is
+// dropped as any layout that does not match it, and the messenger never sees that order.
+func TestLayoutWithInvalidOrderNeverReachesMessenger(t *testing.T) {
+	b, m, _, logs := newTestBridge(t, nil)
+	layout := withOrder(layoutJSON, `["alerts","fields","text","notes"]`)
+	if rec := do(t, b.Handler(), http.MethodPost, "/v1/messages", tokenMain, key("k1"), withLayout(postBody, layout)); rec.Code != http.StatusCreated {
+		t.Fatalf("post answered %d: %s", rec.Code, rec.Body)
+	}
+	if in := m.recorded()[0].in.(MessageInput); in.Layout != nil || in.Body != "b" {
+		t.Fatalf("the messenger got layout %+v, body %q", in.Layout, in.Body)
+	}
+	if log := logs.String(); !strings.Contains(log, "layout dropped") || !strings.Contains(log, "/layout/order/3") {
+		t.Fatalf("the warning does not say where: %s", log)
+	}
+}
+
 func TestInvalidLayoutIsDropped(t *testing.T) {
 	for name, layout := range map[string]string{
-		"not an object":        `"x"`,
-		"missing number":       strings.Replace(layoutJSON, `"number":42,`, "", 1),
-		"unknown status":       strings.Replace(layoutJSON, `"firing"`, `"burning"`, 1),
-		"bad ref":              strings.Replace(layoutJSON, `"ref":"a1"`, `"ref":"A 1"`, 1),
-		"link without url":     strings.Replace(layoutJSON, `"url":"https://muster.example.org/alert-groups/1"`, `"u":1`, 1),
-		"alerts without total": strings.Replace(layoutJSON, `"total":3,`, "", 1),
+		"not an object":          `"x"`,
+		"missing number":         strings.Replace(layoutJSON, `"number":42,`, "", 1),
+		"unknown status":         strings.Replace(layoutJSON, `"firing"`, `"burning"`, 1),
+		"bad ref":                strings.Replace(layoutJSON, `"ref":"a1"`, `"ref":"A 1"`, 1),
+		"link without url":       strings.Replace(layoutJSON, `"url":"https://muster.example.org/alert-groups/1"`, `"u":1`, 1),
+		"alerts without total":   strings.Replace(layoutJSON, `"total":3,`, "", 1),
+		"unknown block in order": withOrder(layoutJSON, `["alerts","fields","text","notes"]`),
+		"order of three blocks":  withOrder(layoutJSON, `["alerts","fields","text"]`),
+		"block twice in order":   withOrder(layoutJSON, `["alerts","fields","text","text"]`),
+		"order not a list":       withOrder(layoutJSON, `"alerts"`),
 	} {
 		t.Run(name, func(t *testing.T) {
 			b, m, _, logs := newTestBridge(t, nil)

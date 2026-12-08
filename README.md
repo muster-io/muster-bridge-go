@@ -126,8 +126,13 @@ never reuses an id that Muster still holds.
    messenger; `owner` and `assignees` name people by the `ref` of an entry of `mentions`, `Ref` being nil where the
    message carries no Mention. A bridge that ignores `layout` keeps working, and so does one that gets a `layout` the specification does not
    accept (a status key of a later Muster, a missing `ref`): the library drops it, logs a warning with where and why
-   and passes nil, while an error anywhere else still answers `invalid`. `Example_layout` in
-   [`example_test.go`](example_test.go) renders one.
+   and passes nil, while an error anywhere else still answers `invalid`. `layout.order` (`Layout.Order`, nil when
+   Muster sends none) names the four movable blocks `fields`, `text`, `labels` and `alerts` in the order of the
+   Route's message layout, each once; a block the Route hides keeps its place in `order` and is empty in `layout`. A
+   bridge that renders `layout` natively follows `order`, and one that ignores it keeps its own order; a `layout`
+   without `order`, from an earlier version of Muster, is in the order `fields`, `text`, `labels`, `alerts`.
+   `Example_layout` in [`example_test.go`](example_test.go) renders one in its `order`, skipping a hidden block, and
+   in its own order when `order` is nil.
 6. Turn Mention markers into native mentions or plain names with `bridge.ReplaceMentions`. Each entry of `mentions`
    has a `Kind`: `user` (also an entry without `kind`), `group` (the group's name in `ExternalId` and `DisplayName`) or
    `everyone` (the symbolic name `channel`, `here`, `all` or `everyone`). To receive groups and everyone, set
