@@ -109,6 +109,71 @@ func TestDirectMessagePressPollAndPush(t *testing.T) {
 	}
 }
 
+func TestDirectMessageAnswerExactFields(t *testing.T) {
+	const path = "/v1/answers"
+	for _, private := range []bool{true, false} {
+		for _, aliasesFirst := range []bool{true, false} {
+			t.Run(fmt.Sprintf("private=%t/aliasesFirst=%t", private, aliasesFirst), func(t *testing.T) {
+				b, m, _, logs := newTestBridge(t, func(c *Config) {
+					if !private {
+						c.Capabilities.PrivateAnswers = nil
+					}
+				})
+				channelID := reportPress(t, b, "channel")
+				p := Press{UpdateID: "page", MessageID: "d1", DirectChatId: "chat-bob", Data: "ack",
+					User: Person{ExternalId: "u-bob", DisplayName: "Bob"}}
+				if err := b.Press(t.Context(), "main", p); err != nil {
+					t.Fatal(err)
+				}
+				pageID := pressID(t, b, p.UpdateID)
+				m.answer = func(_ string, ev ReportedEvent, _ string) (AnswerShownShownAs, error) {
+					if private {
+						return AnswerShownShownAsEphemeral, nil
+					}
+					if ev.DirectChatId != "" {
+						return AnswerShownShownAsDirect, nil
+					}
+					return AnswerShownShownAsThread, nil
+				}
+				for _, tt := range []struct {
+					id, otherID, user, chat, text string
+					fallback                      AnswerShownShownAs
+				}{
+					{pageID, channelID, "u-bob", "chat-bob", "Only for Bob", AnswerShownShownAsDirect},
+					{channelID, pageID, "u-alice", "", "Channel response", AnswerShownShownAsThread},
+				} {
+					canonical := fmt.Sprintf(`"event_id":%q,"text":%q`, tt.id, tt.text)
+					aliases := fmt.Sprintf(`"EVENT_ID":%q,"TEXT":"Other","future":{}`, tt.otherID)
+					fields := canonical + "," + aliases
+					if aliasesFirst {
+						fields = aliases + "," + canonical
+					}
+					shown := tt.fallback
+					if private {
+						shown = AnswerShownShownAsEphemeral
+					}
+					before := m.count("AnswerEvent")
+					for i, body := range []string{"{" + fields + "}", answerBody(tt.otherID)} {
+						rec := do(t, b.Handler(), http.MethodPost, path, tokenMain, key(tt.id), body)
+						answer := decodeJSON(t, rec.Body.Bytes())
+						if rec.Code != http.StatusOK || answer["shown_as"] != string(shown) || answer["replayed"] != (i == 1) {
+							t.Fatalf("answer %d %s, want %s, replayed %t", rec.Code, rec.Body, shown, i == 1)
+						}
+					}
+					if m.count("AnswerEvent") != before+1 {
+						t.Fatal("the answer was not delivered exactly once")
+					}
+					got := m.recorded()[before]
+					if got.event.ID != tt.id || got.event.DirectChatId != tt.chat || got.event.User.ExternalId != tt.user ||
+						got.text != tt.text || strings.Contains(logs.String(), tt.text) {
+						t.Fatal("answer changed its target or text, or logged the text")
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestDirectMessagePressIsPrivate(t *testing.T) {
 	b, m, _, _ := newTestBridge(t, nil)
 	p := Press{UpdateID: "u1", MessageID: "d1", DirectChatId: "chat-alice", User: alice, Data: "ack"}

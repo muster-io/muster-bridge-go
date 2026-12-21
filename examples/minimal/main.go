@@ -132,7 +132,7 @@ func configure(tokenFile, channels, users, pushURL, pushSecretFile string, log *
 
 	c := &chat{log: log, idPrefix: strings.ToLower(rand.Text()[:6]), channels: map[string]bool{}, people: people,
 		private: on["private_answers"], native: on["native_mentions"], messages: map[string]*message{},
-		pages: map[string]bridge.DirectMessageInput{}}
+		pages: map[string]bridge.DirectMessageInput{}, latestPageAnswer: map[string]string{}}
 	for ch := range strings.SplitSeq(channels, ",") {
 		if ch = strings.TrimSpace(ch); ch != "" {
 			c.channels[ch] = true
@@ -250,11 +250,12 @@ type chat struct {
 	private  bool
 	native   bool
 
-	mu       sync.Mutex
-	last     int
-	lastDM   int
-	messages map[string]*message
-	pages    map[string]bridge.DirectMessageInput
+	mu               sync.Mutex
+	last             int
+	lastDM           int
+	messages         map[string]*message
+	pages            map[string]bridge.DirectMessageInput
+	latestPageAnswer map[string]string // keyed by the person who pressed
 }
 
 // chat implements all the optional interfaces of a Messenger.
@@ -334,6 +335,9 @@ func (c *chat) AnswerEvent(_ context.Context, bot string, ev bridge.ReportedEven
 		shown = bridge.AnswerShownShownAsDirect
 	}
 	if ev.DirectChatId != "" {
+		c.mu.Lock()
+		c.latestPageAnswer[ev.User.ExternalId] = text
+		c.mu.Unlock()
 		c.log.Info("minimal: Page answer shown", "message_id", ev.MessageID, "shown_as", shown)
 		return shown, nil
 	}

@@ -507,9 +507,9 @@ func (b *Bridge) validateRequest(ctx context.Context, op *operation, r *http.Req
 	})
 }
 
-// Direct message inputs have exact field names at every level, including buttons and their data. Keep only
-// the fields the schema checked before encoding/json can match an unknown spelling to a struct field.
-func keepDirectFields(value any, schema *openapi3.Schema) {
+// Keep only the fields the schema checked before encoding/json can match an unknown spelling to a struct field.
+// This also protects the event_id that determines who receives an answer.
+func keepExactFields(value any, schema *openapi3.Schema) {
 	switch v := value.(type) {
 	case map[string]any:
 		properties := schema.Properties
@@ -521,14 +521,14 @@ func keepDirectFields(value any, schema *openapi3.Schema) {
 		}
 		for name, field := range v {
 			if ref := properties[name]; ref != nil {
-				keepDirectFields(field, ref.Value)
+				keepExactFields(field, ref.Value)
 			} else {
 				delete(v, name)
 			}
 		}
 	case []any:
 		for _, item := range v {
-			keepDirectFields(item, schema.Items.Value)
+			keepExactFields(item, schema.Items.Value)
 		}
 	}
 }
@@ -537,7 +537,8 @@ func keepDirectFields(value any, schema *openapi3.Schema) {
 func (c *call) decode(v any) error {
 	const mismatch = "The request body does not match api/bridge.yaml."
 	body := c.body
-	if c.op.id == opSendDirectMessage || c.op.id == opEditDirectMessage {
+	switch c.op.id {
+	case opSendDirectMessage, opEditDirectMessage, opAnswerEvent:
 		decoder := json.NewDecoder(bytes.NewReader(body))
 		decoder.UseNumber()
 		var fields map[string]any
@@ -545,7 +546,7 @@ func (c *call) decode(v any) error {
 			return refuse(InvalidError(mismatch))
 		}
 		request := c.b.proto.routes[c.op.id].route.Operation.RequestBody.Value
-		keepDirectFields(fields, request.Content.Get("application/json").Schema.Value)
+		keepExactFields(fields, request.Content.Get("application/json").Schema.Value)
 		body = mustMarshal(fields)
 	}
 	if err := json.Unmarshal(body, v); err != nil {

@@ -23,8 +23,10 @@ protocol version 1; a breaking protocol change would be a new protocol version, 
 ## Quick start
 
 [`examples/minimal/main.go`](examples/minimal/main.go) is a whole bridge in one file. Its messenger lives in memory.
-The log shows channel messages and Account link codes. For Pages it shows only the message id, the presence of
-a layout, the status and the number of buttons. Run it with the token a Bridge Connection in Muster would hold.
+The log shows channel messages and Account link codes. For Page sends and edits it shows only the message id,
+the presence of a layout, the status and the number of buttons. The example keeps each person's latest answer
+to a Page press in memory and leaves the text out of the log. Run it with the token a Bridge Connection in
+Muster would hold.
 
 ```sh
 printf example-token > /tmp/bt
