@@ -465,9 +465,7 @@ func (c *call) read() bool {
 // from an Account link code. Without exact only the spellings other than "layout" go, because
 // json.Unmarshal matches keys without regard to case and would decode a stray "Layout" that nothing has checked.
 func (c *call) withoutLayout(body []byte, exact bool) ([]byte, bool) {
-	channel := c.op.id == opPostMessage || c.op.id == opEditMessage
-	direct := c.op.id == opSendDirectMessage || c.op.id == opEditDirectMessage
-	if !channel && (!direct || exact) {
+	if c.op.id != opPostMessage && c.op.id != opEditMessage {
 		return nil, false
 	}
 	var fields map[string]json.RawMessage
@@ -509,10 +507,49 @@ func (b *Bridge) validateRequest(ctx context.Context, op *operation, r *http.Req
 	})
 }
 
+// Direct message inputs have exact field names at every level, including buttons and their data. Keep only
+// the fields the schema checked before encoding/json can match an unknown spelling to a struct field.
+func keepDirectFields(value any, schema *openapi3.Schema) {
+	switch v := value.(type) {
+	case map[string]any:
+		properties := schema.Properties
+		for _, variant := range schema.OneOf { // layout.owner and layout.alerts are an object or null
+			if variant.Value.Properties != nil {
+				properties = variant.Value.Properties
+				break
+			}
+		}
+		for name, field := range v {
+			if ref := properties[name]; ref != nil {
+				keepDirectFields(field, ref.Value)
+			} else {
+				delete(v, name)
+			}
+		}
+	case []any:
+		for _, item := range v {
+			keepDirectFields(item, schema.Items.Value)
+		}
+	}
+}
+
 // decode decodes the validated body into v.
 func (c *call) decode(v any) error {
-	if err := json.Unmarshal(c.body, v); err != nil {
-		return refuse(InvalidError("The request body does not match api/bridge.yaml."))
+	const mismatch = "The request body does not match api/bridge.yaml."
+	body := c.body
+	if c.op.id == opSendDirectMessage || c.op.id == opEditDirectMessage {
+		decoder := json.NewDecoder(bytes.NewReader(body))
+		decoder.UseNumber()
+		var fields map[string]any
+		if !utf8.Valid(body) || decoder.Decode(&fields) != nil || len(bytes.Trim(body[decoder.InputOffset():], " \t\r\n")) != 0 {
+			return refuse(InvalidError(mismatch))
+		}
+		request := c.b.proto.routes[c.op.id].route.Operation.RequestBody.Value
+		keepDirectFields(fields, request.Content.Get("application/json").Schema.Value)
+		body = mustMarshal(fields)
+	}
+	if err := json.Unmarshal(body, v); err != nil {
+		return refuse(InvalidError(mismatch))
 	}
 	return nil
 }
@@ -715,6 +752,11 @@ func (c *call) findUsers() (any, error) {
 	return list, nil
 }
 
+// Muster must be able to store these ids and match them unchanged on a press and an edit.
+func validDirectID(id string) bool {
+	return id != "" && utf8.ValidString(id) && !strings.ContainsRune(id, 0) && utf8.RuneCountInString(id) <= 512
+}
+
 func (c *call) sendDirectMessage() (any, error) {
 	var in DirectMessageInput
 	if err := c.decode(&in); err != nil {
@@ -736,8 +778,8 @@ func (c *call) sendDirectMessage() (any, error) {
 		return nil, refuse(InvalidError("Buttons on a direct message require a Page with a layout."))
 	}
 	out, err := c.b.dm.SendDirectMessage(c.ctx, c.bot, in)
-	if err == nil && c.page && (out.ChatId == nil || *out.ChatId == "") {
-		return nil, errors.New("the messenger's answer to a Page lacks a non-empty chat_id")
+	if err == nil && c.page && (out.ChatId == nil || !validDirectID(*out.ChatId) || !validDirectID(out.MessageId)) {
+		return nil, errors.New("the messenger's answer to a Page needs valid chat_id and message_id values")
 	}
 	out.Replayed = false
 	return out, err
@@ -748,9 +790,13 @@ func (c *call) editDirectMessage() (any, error) {
 	if err := c.decode(&in); err != nil {
 		return nil, err
 	}
+	messageID := c.r.PathValue("message_id")
+	if !validDirectID(in.ChatId) || !validDirectID(messageID) {
+		return nil, refuse(InvalidError("Editing a Page requires valid chat_id and message_id values."))
+	}
 	if err := c.checkContent(in.Body, nil); err != nil {
 		return nil, err
 	}
 	c.page = true
-	return nil, c.b.dmEditor.EditDirectMessage(c.ctx, c.bot, c.r.PathValue("message_id"), in)
+	return nil, c.b.dmEditor.EditDirectMessage(c.ctx, c.bot, messageID, in)
 }

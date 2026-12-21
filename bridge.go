@@ -54,7 +54,8 @@ type UserFinder interface {
 // DirectMessenger is the Messenger's direct messages, which Capabilities.DirectMessages needs.
 type DirectMessenger interface {
 	// SendDirectMessage sends an Account link code, or a Page when in.Layout is present. For a Page, keep the
-	// buttons' data for Press and return the direct chat's ChatId as well as the MessageId.
+	// buttons' data for Press and return the direct chat's ChatId as well as the MessageId. Both ids must
+	// be valid UTF-8 with 1 to 512 Unicode code points and no NUL.
 	SendDirectMessage(ctx context.Context, bot string, in DirectMessageInput) (DirectMessageSent, error)
 }
 

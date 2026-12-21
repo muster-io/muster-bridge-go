@@ -141,6 +141,40 @@ func TestDirectMessagePressNeedsPagesAndValidChat(t *testing.T) {
 	}
 }
 
+func TestDirectMessagePressIDsBeforeQueue(t *testing.T) {
+	b, _, _, _ := newTestBridge(t, nil)
+	boundary := strings.Repeat("界", 512)
+	valid := Press{UpdateID: "update", MessageID: boundary, DirectChatId: boundary, User: alice, Data: "ack"}
+	valid.User.ExternalId = boundary
+	for _, id := range []string{"", boundary + "x", "a\x00b", "a\xffb"} {
+		badChat, badMessage, badUser := valid, valid, valid
+		badChat.DirectChatId, badMessage.MessageID, badUser.User.ExternalId = id, id, id
+		for _, p := range []Press{badChat, badMessage, badUser} {
+			if p.DirectChatId == "" { // an empty chat means a channel press
+				continue
+			}
+			if err := b.Press(t.Context(), "main", p); !errors.Is(err, ErrInvalidEvent) {
+				t.Errorf("press with invalid id = %v", err)
+			}
+		}
+	}
+	if got := poll(t, b, tokenMain, "?wait=0"); len(got.Raw) != 0 {
+		t.Fatal("invalid press queued")
+	}
+	if err := b.Press(t.Context(), "main", valid); err != nil {
+		t.Fatal(err)
+	}
+	got := poll(t, b, tokenMain, "?wait=0")
+	if len(got.Raw) != 1 {
+		t.Fatalf("queued %d events for a valid press", len(got.Raw))
+	}
+	ev := decodeJSON(t, got.Raw[0])
+	if ev["direct_chat_id"] != boundary || ev["message_id"] != boundary ||
+		ev["user"].(map[string]any)["external_id"] != boundary {
+		t.Fatal("a valid id changed")
+	}
+}
+
 func TestOccurredAtDefaultsToClock(t *testing.T) {
 	b, _, clk, _ := newTestBridge(t, nil)
 	clk.Advance(90 * time.Second)

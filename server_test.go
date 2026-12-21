@@ -216,10 +216,96 @@ func TestDirectMessagePageRequiresChat(t *testing.T) {
 	}
 }
 
+func TestDirectMessagePageIDsBeforeReplay(t *testing.T) {
+	const path = "/v1/direct-messages"
+	boundary := strings.Repeat("界", 512)
+	for _, id := range []string{"", boundary + "x", "a\x00b", "a\xffb"} {
+		for _, invalid := range []DirectMessageSent{
+			{ChatId: new(id), MessageId: "d1"}, {ChatId: new("chat-alice"), MessageId: id},
+		} {
+			b, m, _, _ := newTestBridge(t, nil)
+			send := func() *httptest.ResponseRecorder {
+				return do(t, b.Handler(), http.MethodPost, path, tokenMain, key("page"), pageBody)
+			}
+			m.dm = func(string, DirectMessageInput) (DirectMessageSent, error) { return invalid, nil }
+			wantProblem(t, send(), http.StatusInternalServerError, ClassTransient)
+			m.dm = func(string, DirectMessageInput) (DirectMessageSent, error) {
+				return DirectMessageSent{ChatId: new(boundary), MessageId: boundary}, nil
+			}
+			for _, replayed := range []bool{false, true} {
+				rec := send()
+				out := decodeJSON(t, rec.Body.Bytes())
+				if rec.Code != http.StatusCreated || out["replayed"] != replayed ||
+					out["chat_id"] != boundary || out["message_id"] != boundary {
+					t.Fatalf("retry with valid ids answered %d, replayed %v, want %t", rec.Code, out["replayed"], replayed)
+				}
+			}
+			if m.count("SendDirectMessage") != 2 {
+				t.Fatal("retry did not call the messenger exactly once")
+			}
+		}
+	}
+}
+
+func TestDirectMessageExactFields(t *testing.T) {
+	const path = "/v1/direct-messages"
+	for _, before := range []bool{true, false} {
+		b, m, _, _ := newTestBridge(t, nil)
+		add := func(body, canonical, extensions string) string {
+			if !strings.Contains(body, canonical) {
+				t.Fatalf("missing field in fixture: %s", canonical)
+			}
+			both := canonical + "," + extensions
+			if before {
+				both = extensions + "," + canonical
+			}
+			return strings.Replace(body, canonical, both, 1)
+		}
+		withExtensions := func(body string) string {
+			body = add(body, `"number":42`, `"nUmBeR":7,"future":{"name":"Other"}`)
+			body = add(body, `"label":"#42"`, `"Label":"Other"`)
+			body = add(body, `"title":"HighErrorRate"`, `"TITLE":"Other"`)
+			return add(body, `"summary":""`, `"\u017fummary":"Other"`)
+		}
+		send := withExtensions(pageBody)
+		send = add(send, `"user_external_id":"u-alice"`, `"USER_EXTERNAL_ID":"other","extra":true`)
+		send = add(send, pageButtons, `"BUTTONS":[]`)
+		send = add(send, `"data":"ack.1.signed"`, `"DATA":"other","extension":[1,2]`)
+		send = add(send, `"label":"Snooze 1h"`, `"LABEL":false`)
+		edit := add(withExtensions(pageEditBody), `"chat_id":"chat-alice"`, `"CHAT_ID":"other","new_field":{}`)
+		if rec := do(t, b.Handler(), http.MethodPost, path, tokenMain, key("page"), send); rec.Code != http.StatusCreated {
+			t.Fatalf("Page with extensions answered %d: %s", rec.Code, rec.Body)
+		}
+		if rec := do(t, b.Handler(), http.MethodPut, path+"/d1", tokenMain, nil, edit); rec.Code != http.StatusNoContent {
+			t.Fatalf("edit with extensions answered %d: %s", rec.Code, rec.Body)
+		}
+		code := add(dmBody, `"user_external_id":"u-alice"`, `"BUTTONS":[],"LAYOUT":{}`)
+		if rec := do(t, b.Handler(), http.MethodPost, path, tokenMain, key("code"), code); rec.Code != http.StatusCreated {
+			t.Fatalf("code with extensions answered %d: %s", rec.Code, rec.Body)
+		}
+		var wantSend DirectMessageInput
+		var wantEdit EditDirectMessageInput
+		if err := json.Unmarshal([]byte(pageBody), &wantSend); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal([]byte(pageEditBody), &wantEdit); err != nil {
+			t.Fatal(err)
+		}
+		calls := m.recorded()
+		if len(calls) != 3 || !reflect.DeepEqual(calls[0].in, wantSend) || !reflect.DeepEqual(calls[1].in, wantEdit) {
+			t.Fatalf("an extension changed the direct message or its edit (extensions first: %t)", before)
+		}
+		if in := calls[2].in.(DirectMessageInput); in.Layout != nil || in.Buttons != nil {
+			t.Errorf("an extension turned a code into a Page (extensions first: %t)", before)
+		}
+	}
+}
+
 func TestDirectMessagePageValidation(t *testing.T) {
 	b, m, _, _ := newTestBridge(t, nil)
 	const path = "/v1/direct-messages"
 	for _, body := range []string{
+		pageBody + " {}",
 		withButtons(strings.Replace(pageBody, pageButtons, `"buttons":[]`, 1), 4, "action"),
 		strings.TrimSuffix(dmBody, "}") + "," + pageButtons + "}",
 		withLayout(dmBody, `{"number":"bad"}`),
@@ -232,6 +318,14 @@ func TestDirectMessagePageValidation(t *testing.T) {
 		strings.Replace(pageEditBody, `"chat_id":"chat-alice",`, "", 1)), http.StatusBadRequest, ClassInvalid)
 	wantProblem(t, do(t, b.Handler(), http.MethodPut, path+"/d1", tokenMain, nil,
 		strings.Replace(pageEditBody, "HighErrorRate", strings.Repeat("é", 501), 1)), http.StatusBadRequest, ClassInvalid)
+	for _, id := range []string{"a%00b", "a%FFb"} {
+		wantProblem(t, do(t, b.Handler(), http.MethodPut, path+"/"+id, tokenMain, nil, pageEditBody),
+			http.StatusBadRequest, ClassInvalid)
+	}
+	for _, chat := range []string{`a\u0000b`, "a\xffb"} {
+		wantProblem(t, do(t, b.Handler(), http.MethodPut, path+"/d1", tokenMain, nil,
+			strings.Replace(pageEditBody, "chat-alice", chat, 1)), http.StatusBadRequest, ClassInvalid)
+	}
 	if len(m.recorded()) != 0 {
 		t.Fatal("the messenger received an invalid Page")
 	}

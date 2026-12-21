@@ -133,7 +133,8 @@ const (
 
 // Press reports a press. It returns once the event is queued; pushes happen in the background, so a bridge confirms
 // the press to its messenger within its deadline independently of Muster. The bridge must offer buttons and,
-// for a press with DirectChatId, Pages.
+// for a press with DirectChatId, Pages. The chat, message and person ids of such a press each need
+// 1 to 512 Unicode code points in valid UTF-8 with no NUL.
 func (b *Bridge) Press(ctx context.Context, bot string, p Press) error {
 	if _, ok := b.bots[bot]; !ok {
 		return ErrUnknownBot
@@ -151,6 +152,9 @@ func (b *Bridge) Press(ctx context.Context, bot string, p Press) error {
 	if p.DirectChatId != "" {
 		if !offersPages(b.info.Capabilities) {
 			return fmt.Errorf("%w: a direct press needs capabilities.direct_messages.pages", ErrNotOffered)
+		}
+		if !validDirectID(p.DirectChatId) || !validDirectID(p.MessageID) || !validDirectID(p.User.ExternalId) {
+			return fmt.Errorf("%w: a direct press needs valid direct_chat_id, message_id and user.external_id values", ErrInvalidEvent)
 		}
 		ev.DirectChatId = &p.DirectChatId
 	}
