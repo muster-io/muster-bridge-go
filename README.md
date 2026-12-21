@@ -22,8 +22,9 @@ protocol version 1; a breaking protocol change would be a new protocol version, 
 
 ## Quick start
 
-[`examples/minimal/main.go`](examples/minimal/main.go) is a whole bridge in one file: its messenger lives in memory and
-writes every message the bot posts to the log. Run it with a token, the one a Bridge Connection in Muster would hold:
+[`examples/minimal/main.go`](examples/minimal/main.go) is a whole bridge in one file. Its messenger lives in memory.
+The log shows channel messages and Account link codes. For Pages it shows only the message id, the presence of
+a layout, the status and the number of buttons. Run it with the token a Bridge Connection in Muster would hold.
 
 ```sh
 printf example-token > /tmp/bt
@@ -32,7 +33,7 @@ go run ./examples/minimal -token-file /tmp/bt
 
 It listens on `127.0.0.1:18095` (`-listen`), knows the channels `alerts` and `ops` (`-channels`) and the people
 `alice` and `bob` (`-users`), and offers every feature of the protocol, or only those that `BRIDGE_FEATURES` lists:
-`buttons`, `thread_messages`, `direct_messages` (which also turns on `user_lookup` `login`), `private_answers`,
+`buttons`, `thread_messages`, `direct_messages` (including Pages and `user_lookup` by login), `private_answers`,
 `native_mentions`, `quiet_messages`, `status_color`, `deletion_events` and `delete`. With `-push-url` and
 `-push-secret-file` it pushes its events as well. In another terminal:
 
@@ -46,13 +47,14 @@ Then let Muster's conformance check run every step of the protocol against it, f
 check reaches the example on the host's loopback, which `--network host` gives only on Linux:
 
 ```sh
-docker run --rm --network host -v /tmp/bt:/token:ro ghcr.io/muster-io/muster:latest bridge check \
+docker run --rm --network host -v /tmp/bt:/token:ro ghcr.io/muster-io/muster:edge bridge check \
   http://127.0.0.1:18095 --token-file /token --channel alerts --forbidden-channel nobot --handle alice \
   --no-interactive
 ```
 
 ```text
 PASS info
+ROLES messenger
 PASS channel_check
 PASS post
 PASS replayed_key
@@ -63,11 +65,14 @@ PASS thread_ref
 PASS forbidden_channel
 PASS user_lookup
 PASS direct_message
+PASS direct_message_page
 PASS delete
 PASS poll
 SKIP press: --no-interactive
 SKIP push: --no-interactive
 PASS answer
+SKIP notification: the bridge is not in the role gateway
+SKIP notification_acknowledged: the bridge is not in the role gateway
 ```
 
 The heart of the example is a `bridge.Config`, a messenger and the handler:
@@ -84,12 +89,12 @@ cfg := bridge.Config{
 			Styles: []bridge.ButtonStyle{bridge.ButtonStylePrimary, bridge.ButtonStyleSuccess,
 				bridge.ButtonStyleNeutral, bridge.ButtonStyleDanger}},
 		ThreadMessages: new(bridge.CapabilitiesThreadMessagesAll),
-		DirectMessages: &bridge.Capabilities_DirectMessages{BotCanStart: true},
+		DirectMessages: &bridge.Capabilities_DirectMessages{BotCanStart: true, Pages: new(true)},
 		Delete:         &bridge.Capabilities_Delete{},
 	},
 	UserLookup: bridge.InfoUserLookupLogin,
 }
-b, err := bridge.New(cfg, c) // c implements Messenger, UserFinder, DirectMessenger and Deleter
+b, err := bridge.New(cfg, c) // c implements Messenger, UserFinder, DirectMessenger, DirectMessageEditor and Deleter
 
 mux := http.NewServeMux()
 mux.Handle("/v1/", b.Handler())
@@ -107,7 +112,8 @@ never reuses an id that Muster still holds.
 1. Implement [`bridge.Messenger`](https://pkg.go.dev/github.com/muster-io/muster-bridge-go#Messenger): `PostMessage`,
    `EditMessage`, `ReplyInThread`, `CheckChannel` and `AnswerEvent`, each given the name of the bot whose token Muster
    sent. For the features you declare, also `UserFinder` (a `UserLookup` other than `none`), `DirectMessenger`
-   (`Capabilities.DirectMessages`) and `Deleter` (`Capabilities.Delete`); `bridge.New` refuses a configuration whose
+   (`Capabilities.DirectMessages`), `DirectMessageEditor` (`Capabilities.DirectMessages.Pages`) and `Deleter`
+   (`Capabilities.Delete`). `bridge.New` refuses a configuration whose
    features lack their interface, or whose `info` would not match the protocol, and names the reason.
 2. Answer the messenger's failures with `bridge.TransientError`, `RateLimitedError` (with the wait and the scope),
    `GoneError` (with `bridge.ReasonEditWindowClosed` for an edit the messenger refuses only for the message's age),
@@ -119,12 +125,13 @@ never reuses an id that Muster still holds.
 4. Report what the messenger tells you: `b.Press`, `b.ThreadMessage`, `b.MessageDeleted` and `b.DirectMessage`. Each
    returns at once, so you confirm a press to your messenger within its deadline whatever Muster does; give the
    messenger's own update id, so that an update it delivers twice is queued once. A direct message that is an Account
-   link token becomes an `account_link` event; any other direct message is ignored.
+   link token becomes an `account_link` event. Other text sent to the bot privately is ignored.
 5. Render either `body` or `layout`. A Root message and a test message carry both; `MessageInput.Layout` and
    `MessageContent.Layout` are nil when Muster sends none (a Storm summary, a Thread reply, a message of a Route's own
    template), and the bridge then renders `body`. `layout` is plain data whose values the bridge escapes for its
    messenger; `owner` and `assignees` name people by the `ref` of an entry of `mentions`, `Ref` being nil where the
-   message carries no Mention. A bridge that ignores `layout` keeps working, and so does one that gets a `layout` the specification does not
+   message carries no Mention. For Root and test messages, a bridge that ignores `layout` keeps working, and so
+   does one that gets a `layout` the specification does not
    accept (a status key of a later Muster, a missing `ref`): the library drops it, logs a warning with where and why
    and passes nil, while an error anywhere else still answers `invalid`. `layout.order` (`Layout.Order`, nil when
    Muster sends none) names the four movable blocks `fields`, `text`, `labels` and `alerts` in the order of the
@@ -151,6 +158,29 @@ never reuses an id that Muster still holds.
 The package documentation, on [pkg.go.dev](https://pkg.go.dev/github.com/muster-io/muster-bridge-go) and in
 [`doc.go`](doc.go), describes what the library does for every operation; [`example_test.go`](example_test.go) has
 runnable examples.
+
+## Pages by direct message
+
+For Account link codes alone, keep implementing `DirectMessenger`. A code has no layout and needs only a
+`MessageId` in the answer. Set `Capabilities.DirectMessages.Pages` to `new(true)` to declare
+`direct_messages.pages`. This promises to send and edit Pages and to report presses if you offer buttons.
+`bridge.New` then requires both `DirectMessenger` and `DirectMessageEditor`.
+
+* **Send** a Page when `SendDirectMessage` receives a non-nil `Layout`. Render the CommonMark `Body` or use the
+  plain text of the layout as in `Example_directMessagePage` in [`example_test.go`](example_test.go). Show the
+  supplied `Buttons` in order and keep each button's data. Return both `MessageId` and a non-empty `ChatId`.
+  The library returns those ids on replay. For a known refusal of a Page, use
+  `bridge.ForbiddenError(detail, bridge.ReasonBotBlocked)` or `bridge.ReasonAccountUnavailable` as appropriate.
+  For other refusals use `bridge.ForbiddenError(detail)`.
+* **Report a press** with `b.Press`. Set `Press.DirectChatId` to the returned chat id, `MessageID` to the message
+  id, `User` to the person who pressed and `Data` to the button's original data. The event carries
+  `direct_chat_id` in both polling and push. `Press.Chat` stays local. In `AnswerEvent`, keep the answer private.
+  If an ephemeral answer or pop-up is unavailable, reply in the direct chat with the person who pressed and
+  return `bridge.AnswerShownShownAsDirect`. Only channel presses fall back to the Thread.
+* **Edit** the Page in `in.ChatId` by the message id given to `EditDirectMessage`. Replace its text and layout,
+  remove all buttons and avoid notifying the person again where the messenger permits. Repeating an edit should
+  succeed. Return `bridge.GoneError` if the person deleted the Page. Report `MessageDeleted` only for channel
+  messages, even when the messenger uses the same ids in direct chats.
 
 ## Writing a gateway
 
@@ -201,8 +231,9 @@ the same in your bridge's tests with your messenger's own means.
 
 [`examples/chat`](examples/chat) is a bridge with a messenger of its own: a small chat in memory with a web page —
 channels, Threads, buttons in their style hints, direct chats between a person and the bot, a picker of who you are,
-and an event log — served beside the Bridge protocol on one port. It offers every feature of the protocol, so that
-Muster can be tried, and tested, without a real messenger. Its image is published for linux/amd64 and linux/arm64, as
+and an event log — served beside the Bridge protocol on one port. Its direct messages support Account link codes
+only, so `muster bridge check` skips `direct_message_page` here. To try Pages, use the minimal example with
+`--handle alice` on the check. The chat image is published for linux/amd64 and linux/arm64, as
 `vX.Y.Z` for each release and as `edge` and `sha-<7 hex digits>` for each commit on `master`:
 
 ```sh

@@ -42,12 +42,17 @@ CONFORMANCE_DIR := $(BIN)/conformance
 CHECK_FLAGS := --token-file /token --channel alerts --forbidden-channel nobot --handle alice
 GATEWAY_FLAGS := --token-file /token --contact +10000000001
 STEPS := info channel_check post replayed_key buttons edit thread_reply thread_ref forbidden_channel user_lookup \
-	direct_message delete poll press push answer notification notification_acknowledged
+	direct_message direct_message_page delete poll press push answer notification notification_acknowledged
 GATEWAY_SKIP := notification notification_acknowledged
 RUN1_SKIP := press push $(GATEWAY_SKIP)
-RUN2_SKIP := buttons user_lookup direct_message delete press push $(GATEWAY_SKIP)
+RUN2_SKIP := buttons user_lookup direct_message direct_message_page delete press push $(GATEWAY_SKIP)
 RUN1_PASS := $(filter-out $(RUN1_SKIP),$(STEPS))
 RUN2_PASS := $(filter-out $(RUN2_SKIP),$(STEPS))
+# The chat example sends Account link codes only.
+CHAT_SKIP := $(RUN1_SKIP) direct_message_page
+CHAT_PASS := $(filter-out $(CHAT_SKIP),$(STEPS))
+CHAT_SKIP_INTERACTIVE := $(GATEWAY_SKIP) direct_message_page
+CHAT_PASS_INTERACTIVE := $(filter-out $(CHAT_SKIP_INTERACTIVE),$(STEPS))
 # A bridge whose only role is gateway passes these and skips the steps of the role messenger.
 GATEWAY_PASS := info poll answer notification
 GATEWAY_SKIP_RUN := $(filter-out $(GATEWAY_PASS),$(STEPS))
@@ -347,7 +352,7 @@ stop
 
 echo "== chat 1: every feature, --no-interactive"
 if start chat-all "$$chat"; then
-	unattended chat-all "$(RUN1_PASS)" "$(RUN1_SKIP)" "$(CHECK_FLAGS)"
+	unattended chat-all "$(CHAT_PASS)" "$(CHAT_SKIP)" "$(CHECK_FLAGS)"
 else
 	failed=1
 fi
@@ -365,7 +370,7 @@ echo "== chat 3: every feature, interactive, the example pushing to the check's 
 if start chat-interactive env BRIDGE_PUSH_URL=http://$(PUSH_LISTEN)/ "$$chat" \
 	-push-secret-file "$$dir/push-secret"; then
 	interactive chat-interactive press message_id http://$(EXAMPLE_LISTEN)/chat/api/press \
-		'{"message_id":"%s","user":"alice","button":0}' "$(filter-out $(GATEWAY_SKIP),$(STEPS))" "$(GATEWAY_SKIP)" \
+		'{"message_id":"%s","user":"alice","button":0}' "$(CHAT_PASS_INTERACTIVE)" "$(CHAT_SKIP_INTERACTIVE)" \
 		"$(CHECK_FLAGS)"
 else
 	failed=1

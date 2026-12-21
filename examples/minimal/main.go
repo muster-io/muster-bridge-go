@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: MIT
 // Copyright The Muster Authors
 
-// Command minimal is a bridge whose messenger lives in memory and writes everything the bot posts to its log, so that
+// Command minimal is a bridge whose messenger lives in memory and logs the bot's activity, so that
 // Muster, muster bridge check or a person with curl can try the Bridge protocol without a real messenger.
 //
 //	printf example-token > /tmp/bt
 //	go run ./examples/minimal -token-file /tmp/bt
 //
 // It offers every feature, or with BRIDGE_FEATURES only those it lists, comma-separated: buttons, thread_messages,
-// direct_messages (which also turns on user_lookup login), private_answers, native_mentions, quiet_messages,
+// direct_messages (including Pages and user_lookup login), private_answers, native_mentions, quiet_messages,
 // status_color, deletion_events and delete. Outside the protocol it serves POST /demo/press {"message_id", "user"},
 // which presses the first button of the message as the person with that login. Unlike the protocol, which needs the
 // token, it has no authentication of its own: the example listens on loopback by default.
@@ -113,7 +113,7 @@ func configure(tokenFile, channels, users, pushURL, pushSecretFile string, log *
 		caps.ThreadMessages = new(bridge.CapabilitiesThreadMessagesAll)
 	}
 	if on["direct_messages"] {
-		caps.DirectMessages = &bridge.Capabilities_DirectMessages{BotCanStart: true}
+		caps.DirectMessages = &bridge.Capabilities_DirectMessages{BotCanStart: true, Pages: new(true)}
 		cfg.UserLookup = bridge.InfoUserLookupLogin
 	}
 	if on["private_answers"] {
@@ -131,7 +131,8 @@ func configure(tokenFile, channels, users, pushURL, pushSecretFile string, log *
 	}
 
 	c := &chat{log: log, idPrefix: strings.ToLower(rand.Text()[:6]), channels: map[string]bool{}, people: people,
-		private: on["private_answers"], native: on["native_mentions"], messages: map[string]*message{}}
+		private: on["private_answers"], native: on["native_mentions"], messages: map[string]*message{},
+		pages: map[string]bridge.DirectMessageInput{}}
 	for ch := range strings.SplitSeq(channels, ",") {
 		if ch = strings.TrimSpace(ch); ch != "" {
 			c.channels[ch] = true
@@ -238,8 +239,7 @@ type message struct {
 	deleted bool
 }
 
-// chat is the in-memory messenger: it implements bridge.Messenger, bridge.UserFinder, bridge.DirectMessenger and
-// bridge.Deleter. Every message it keeps is also written to the log, which stands in for the messenger's screen.
+// chat keeps Pages separate from channel messages so that channel operations never touch a direct chat.
 type chat struct {
 	log *slog.Logger
 	// idPrefix starts the ids of this process's messages, so that a restarted example never hands out an id that
@@ -254,14 +254,16 @@ type chat struct {
 	last     int
 	lastDM   int
 	messages map[string]*message
+	pages    map[string]bridge.DirectMessageInput
 }
 
-// chat is a Messenger, and offers every feature with UserFinder, DirectMessenger and Deleter.
+// chat implements all the optional interfaces of a Messenger.
 var (
-	_ bridge.Messenger       = (*chat)(nil)
-	_ bridge.UserFinder      = (*chat)(nil)
-	_ bridge.DirectMessenger = (*chat)(nil)
-	_ bridge.Deleter         = (*chat)(nil)
+	_ bridge.Messenger           = (*chat)(nil)
+	_ bridge.UserFinder          = (*chat)(nil)
+	_ bridge.DirectMessenger     = (*chat)(nil)
+	_ bridge.DirectMessageEditor = (*chat)(nil)
+	_ bridge.Deleter             = (*chat)(nil)
 )
 
 var errNoMessage = bridge.GoneError("No message has this id.")
@@ -328,6 +330,12 @@ func (c *chat) AnswerEvent(_ context.Context, bot string, ev bridge.ReportedEven
 		shown = bridge.AnswerShownShownAsDirect
 	case ev.Type == bridge.EventTypePress && c.private:
 		shown = bridge.AnswerShownShownAsEphemeral
+	case ev.DirectChatId != "":
+		shown = bridge.AnswerShownShownAsDirect
+	}
+	if ev.DirectChatId != "" {
+		c.log.Info("minimal: Page answer shown", "message_id", ev.MessageID, "shown_as", shown)
+		return shown, nil
 	}
 	c.log.Info("minimal: answer shown", "bot", bot, "event_id", ev.ID, "type", ev.Type, "message_id", ev.MessageID,
 		"person", ev.User.ExternalId, "chat", ev.Chat, "shown_as", shown, "text", text)
@@ -345,17 +353,46 @@ func (c *chat) FindUser(_ context.Context, _, handle string) (*bridge.Person, er
 func (c *chat) SendDirectMessage(_ context.Context, bot string, in bridge.DirectMessageInput) (
 	bridge.DirectMessageSent, error) {
 	if _, ok := c.people[in.UserExternalId]; !ok {
+		if in.Layout != nil {
+			return bridge.DirectMessageSent{}, bridge.ForbiddenError("Unknown person.", bridge.ReasonAccountUnavailable)
+		}
 		return bridge.DirectMessageSent{}, bridge.ForbiddenError("This person cannot receive a message from the bot.")
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.lastDM++
 	id := c.idPrefix + "-d" + strconv.Itoa(c.lastDM)
+	if in.Layout != nil {
+		c.pages[id] = in
+		buttons := 0
+		if in.Buttons != nil {
+			buttons = len(*in.Buttons)
+		}
+		c.log.Info("minimal: direct message sent", "message_id", id, "layout", true,
+			"status", in.Layout.Status.Key, "buttons", buttons)
+		return bridge.DirectMessageSent{MessageId: id, ChatId: new(directChat(in.UserExternalId))}, nil
+	}
 	// The log is the person's screen here, so the body is logged: it carries the Account link code that the person
 	// must see. A real bridge never logs the body of a direct message; it may hold such a code or another secret.
 	c.log.Info("minimal: direct message sent", "bot", bot, "message_id", id, "person", in.UserExternalId,
 		"body", in.Body)
 	return bridge.DirectMessageSent{MessageId: id}, nil
+}
+
+func directChat(user string) string { return "direct-" + user }
+
+func (c *chat) EditDirectMessage(_ context.Context, _, messageID string, in bridge.EditDirectMessageInput) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	page, ok := c.pages[messageID]
+	if !ok || directChat(page.UserExternalId) != in.ChatId {
+		return errNoMessage
+	}
+	page.Body, page.Layout, page.Buttons = in.Body, &in.Layout, nil
+	c.pages[messageID] = page
+	c.log.Info("minimal: direct message edited", "message_id", messageID, "layout", true,
+		"status", in.Layout.Status.Key, "buttons", 0)
+	return nil
 }
 
 func (c *chat) DeleteMessage(_ context.Context, bot, messageID string) error {
@@ -391,6 +428,11 @@ func (c *chat) demoPress(w http.ResponseWriter, r *http.Request, b *bridge.Bridg
 	if m := c.find(req.MessageID); m != nil && len(m.buttons) > 0 {
 		press = bridge.Press{MessageID: req.MessageID, User: person, Data: m.buttons[0].Data, Chat: m.channel}
 		label = m.buttons[0].Label
+	} else if page := c.pages[req.MessageID]; page.UserExternalId == person.ExternalId &&
+		page.Buttons != nil && len(*page.Buttons) > 0 {
+		button := (*page.Buttons)[0]
+		press = bridge.Press{MessageID: req.MessageID, DirectChatId: directChat(person.ExternalId),
+			User: person, Data: button.Data}
 	}
 	c.mu.Unlock()
 	if press.MessageID == "" {
@@ -405,8 +447,12 @@ func (c *chat) demoPress(w http.ResponseWriter, r *http.Request, b *bridge.Bridg
 		c.log.Error("minimal: the press could not be reported", "error", err.Error())
 		http.Error(w, "the press could not be reported", http.StatusInternalServerError)
 	default:
-		c.log.Info("minimal: button pressed", "bot", botName, "message_id", req.MessageID, "person", req.User,
-			"label", label)
+		if press.DirectChatId != "" {
+			c.log.Info("minimal: Page button pressed", "message_id", req.MessageID)
+		} else {
+			c.log.Info("minimal: button pressed", "bot", botName, "message_id", req.MessageID, "person", req.User,
+				"label", label)
+		}
 		w.WriteHeader(http.StatusNoContent)
 	}
 }

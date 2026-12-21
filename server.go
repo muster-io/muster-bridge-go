@@ -41,6 +41,7 @@ const (
 	opCheckChannel      = "checkChannel"
 	opFindUsers         = "findUsers"
 	opSendDirectMessage = "sendDirectMessage"
+	opEditDirectMessage = "editDirectMessage"
 	opAnswerEvent       = "answerEvent"
 	opPollEvents        = "pollEvents"
 	opSendNotification  = "sendNotification"
@@ -93,6 +94,9 @@ var operations = []*operation{
 		asReplay: replayOf(func(a *DirectMessageSent) { a.Replayed = true }),
 		served:   messengerOnly(func(b *Bridge) bool { return b.info.Capabilities.DirectMessages != nil }),
 		run:      (*call).sendDirectMessage},
+	{id: opEditDirectMessage, method: http.MethodPut, path: "/v1/direct-messages/{message_id}", status: http.StatusNoContent,
+		served: messengerOnly(func(b *Bridge) bool { return offersPages(b.info.Capabilities) }),
+		run:    (*call).editDirectMessage},
 	{id: opSendNotification, method: http.MethodPost, path: "/v1/notifications", status: http.StatusCreated,
 		asReplay: replayOf(func(a *NotificationSent) { a.Replayed = true }), run: (*call).sendNotification},
 	{id: opAnswerEvent, method: http.MethodPost, path: "/v1/answers", status: http.StatusOK,
@@ -327,6 +331,7 @@ type call struct {
 	claimID string
 	claimed bool
 	saved   bool
+	page    bool
 }
 
 // refusal is an answer of the library itself, written as it is.
@@ -456,12 +461,13 @@ func (c *call) read() bool {
 	return true
 }
 
-// withoutLayout is the body of a message without a layout key, for the operations that carry one. With exact, the
-// key "layout" goes too: a layout that does not match the specification is dropped and the message goes on, because
-// a bridge that ignores layout is unaffected. Without it only the spellings other than "layout" go, because
+// withoutLayout strips a bad layout from a channel message only. A Page needs its layout to distinguish it
+// from an Account link code. Without exact only the spellings other than "layout" go, because
 // json.Unmarshal matches keys without regard to case and would decode a stray "Layout" that nothing has checked.
 func (c *call) withoutLayout(body []byte, exact bool) ([]byte, bool) {
-	if c.op.id != opPostMessage && c.op.id != opEditMessage {
+	channel := c.op.id == opPostMessage || c.op.id == opEditMessage
+	direct := c.op.id == opSendDirectMessage || c.op.id == opEditDirectMessage
+	if !channel && (!direct || exact) {
 		return nil, false
 	}
 	var fields map[string]json.RawMessage
@@ -557,10 +563,17 @@ func (c *call) fail(err error) {
 			c.b.writeError(c.w, TransientError(detailMessenger))
 			return
 		}
-		if e.Reason != "" && (e.Reason != ReasonEditWindowClosed || class != ClassGone) {
+		var directReason *DirectMessageProblemReason
+		if c.page && e.Class == ClassForbidden && (e.Reason == ReasonBotBlocked || e.Reason == ReasonAccountUnavailable) {
+			directReason = new(DirectMessageProblemReason(e.Reason))
+		} else if e.Reason != "" && (e.Reason != ReasonEditWindowClosed || class != ClassGone) {
 			c.log(slog.LevelError, "bridge: the messenger gave a reason the protocol does not define for this answer; "+
 				"it is not sent", slog.String("class", string(class)),
 				slog.String("reason", c.b.redact(string(e.Reason), c.note.secrets...)))
+		}
+		if class == ClassForbidden && (c.op.id == opSendDirectMessage || c.op.id == opEditDirectMessage) {
+			c.writeDirectForbidden(e.Detail, directReason)
+			return
 		}
 		if class != e.Class {
 			mapped := *e
@@ -707,7 +720,37 @@ func (c *call) sendDirectMessage() (any, error) {
 	if err := c.decode(&in); err != nil {
 		return nil, err
 	}
+	c.page = in.Layout != nil
+	if c.page {
+		if !offersPages(c.b.info.Capabilities) {
+			return nil, refuse(InvalidError("This bridge does not offer Pages (capabilities.direct_messages.pages)."))
+		}
+		var buttons []Button
+		if in.Buttons != nil {
+			buttons = *in.Buttons
+		}
+		if err := c.checkContent(in.Body, buttons); err != nil {
+			return nil, err
+		}
+	} else if in.Buttons != nil {
+		return nil, refuse(InvalidError("Buttons on a direct message require a Page with a layout."))
+	}
 	out, err := c.b.dm.SendDirectMessage(c.ctx, c.bot, in)
+	if err == nil && c.page && (out.ChatId == nil || *out.ChatId == "") {
+		return nil, errors.New("the messenger's answer to a Page lacks a non-empty chat_id")
+	}
 	out.Replayed = false
 	return out, err
+}
+
+func (c *call) editDirectMessage() (any, error) {
+	var in EditDirectMessageInput
+	if err := c.decode(&in); err != nil {
+		return nil, err
+	}
+	if err := c.checkContent(in.Body, nil); err != nil {
+		return nil, err
+	}
+	c.page = true
+	return nil, c.b.dmEditor.EditDirectMessage(c.ctx, c.bot, c.r.PathValue("message_id"), in)
 }

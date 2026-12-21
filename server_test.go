@@ -32,8 +32,20 @@ const (
 		`"assignees":[{"name":"Bob","ref":null}],"owner":{"name":"Alice","ref":"a1","team":{"name":"SRE"}},` +
 		`"notices":["Reopened ×2"],"links":[{"label":"Open in Muster","url":"https://muster.example.org/alert-groups/1"},` +
 		`{"label":"Dashboard","url":"https://grafana.example.org/d/п"}]}`
-	replyBody = `{"thread_ref":null,"body":"b","buttons":[],"mentions":[],"notify":false}`
-	dmBody    = `{"user_external_id":"u-alice","body":"Your code is 123456."}`
+	replyBody  = `{"thread_ref":null,"body":"b","buttons":[],"mentions":[],"notify":false}`
+	dmBody     = `{"user_external_id":"u-alice","body":"Your code is 123456."}`
+	pageFields = `"number":42,"title":"HighErrorRate","order":["fields","text","labels","alerts"],` +
+		`"fields":[],"summary":"","description":"","labels":[],"alerts":null,"assignees":[],"owner":null,` +
+		`"links":[{"label":"#42","url":"https://muster.example.org/alert-groups/42"}],`
+	pageTail    = `Step 1 of the chain SRE · important\nHighErrorRate\n[#42](https://muster.example.org/alert-groups/42)\nRoute API · Team SRE`
+	pageButtons = `"buttons":[{"label":"Acknowledge","style":"primary","data":"ack.1.signed"},` +
+		`{"label":"Snooze 1h","style":"neutral","data":"snooze.1.signed"}]`
+	pageBody = `{"user_external_id":"u-alice","body":"Page · critical\n` + pageTail + `",` + pageButtons +
+		`,"layout":{` + pageFields + `"status":{"key":"firing","word":"Firing"},` +
+		`"notices":["Page · critical","Step 1 of the chain SRE · important","Route API · Team SRE"]}}`
+	pageEditBody = `{"chat_id":"chat-alice","body":"Page · critical\nAcknowledged by Alice at 03:21\n` + pageTail +
+		`","layout":{` + pageFields + `"status":{"key":"acknowledged","word":"Acknowledged"},` +
+		`"notices":["Page · critical","Acknowledged by Alice at 03:21","Step 1 of the chain SRE · important","Route API · Team SRE"]}}`
 )
 
 // withBody is a request body with its "body" replaced.
@@ -93,6 +105,7 @@ func TestHandlerServesEveryOperation(t *testing.T) {
 		{http.MethodPost, "/v1/channels/alerts/check", nil, "", http.StatusOK, "CheckChannel"},
 		{http.MethodGet, "/v1/users?handle=alice", nil, "", http.StatusOK, "FindUser"},
 		{http.MethodPost, "/v1/direct-messages", key("k3"), dmBody, http.StatusCreated, "SendDirectMessage"},
+		{http.MethodPut, "/v1/direct-messages/d1", nil, pageEditBody, http.StatusNoContent, "EditDirectMessage"},
 		{http.MethodPost, "/v1/answers", key("k4"), answerBody(id), http.StatusOK, "AnswerEvent"},
 		{http.MethodGet, "/v1/events?wait=0", nil, "", http.StatusOK, ""},
 	}
@@ -139,6 +152,99 @@ func TestHandlerAnswers(t *testing.T) {
 				t.Fatalf("answer = %s, want %s", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestDirectMessagePageSendReplayAndEdit(t *testing.T) {
+	b, m, _, _ := newTestBridge(t, func(c *Config) { c.Capabilities.DirectMessages.BotCanStart = false })
+	h := b.Handler()
+	const path = "/v1/direct-messages"
+	for i, body := range []string{pageBody, dmBody} {
+		rec := do(t, h, http.MethodPost, path, tokenOther, key("page"), body)
+		want := fmt.Sprintf(`{"chat_id":"chat-alice","message_id":"d1","replayed":%t}`, i > 0)
+		if rec.Code != http.StatusCreated || rec.Body.String() != want {
+			t.Fatalf("send %d answered %d %s, want %s", i, rec.Code, rec.Body, want)
+		}
+	}
+	for _, id := range []string{"d1", "d1", "d%2F2"} {
+		rec := do(t, h, http.MethodPut, path+"/"+id, tokenOther, nil, pageEditBody)
+		if rec.Code != http.StatusNoContent || rec.Body.Len() != 0 {
+			t.Fatalf("edit %q answered %d %s", id, rec.Code, rec.Body)
+		}
+	}
+	calls := m.recorded()
+	var send DirectMessageInput
+	var edit EditDirectMessageInput
+	if err := json.Unmarshal([]byte(pageBody), &send); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(pageEditBody), &edit); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 4 || calls[0].bot != "other" || calls[0].key != "page" ||
+		!reflect.DeepEqual(calls[0].in, send) || send.Buttons == nil || len(*send.Buttons) != 2 ||
+		(*send.Buttons)[0].Data != "ack.1.signed" || (*send.Buttons)[1].Data != "snooze.1.signed" {
+		t.Fatalf("Page calls = %+v", calls)
+	}
+	for i, id := range []string{"d1", "d1", "d/2"} {
+		call := calls[i+1]
+		if call.method != "EditDirectMessage" || call.bot != "other" || call.id != id || !reflect.DeepEqual(call.in, edit) {
+			t.Fatalf("edit %q = %+v", id, call)
+		}
+	}
+	m.err = GoneError("The person deleted the Page.")
+	wantProblem(t, do(t, h, http.MethodPut, path+"/d1", tokenOther, nil, pageEditBody), http.StatusNotFound, ClassGone)
+	if got := poll(t, b, tokenOther, "?wait=0").Raw; len(got) != 0 {
+		t.Fatalf("a deleted Page produced events %s", got)
+	}
+}
+
+func TestDirectMessagePageRequiresChat(t *testing.T) {
+	b, m, _, _ := newTestBridge(t, nil)
+	send := func() *httptest.ResponseRecorder {
+		return do(t, b.Handler(), http.MethodPost, "/v1/direct-messages", tokenMain, key("page"), pageBody)
+	}
+	for _, chat := range []*string{nil, new(""), new(strings.Repeat("a", 513))} {
+		m.dm = func(string, DirectMessageInput) (DirectMessageSent, error) {
+			return DirectMessageSent{MessageId: "d1", ChatId: chat}, nil
+		}
+		wantProblem(t, send(), http.StatusInternalServerError, ClassTransient)
+	}
+	m.dm = nil
+	if rec := send(); rec.Code != http.StatusCreated || decodeJSON(t, rec.Body.Bytes())["replayed"] != false {
+		t.Fatalf("the failed send was stored: %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestDirectMessagePageValidation(t *testing.T) {
+	b, m, _, _ := newTestBridge(t, nil)
+	const path = "/v1/direct-messages"
+	for _, body := range []string{
+		withButtons(strings.Replace(pageBody, pageButtons, `"buttons":[]`, 1), 4, "action"),
+		strings.TrimSuffix(dmBody, "}") + "," + pageButtons + "}",
+		withLayout(dmBody, `{"number":"bad"}`),
+		strings.Replace(pageBody, "HighErrorRate", strings.Repeat("é", 501), 1),
+		strings.Replace(pageBody, pageButtons, `"buttons":[{"label":"Ack","style":"primary","data":"bad data"}]`, 1),
+	} {
+		wantProblem(t, do(t, b.Handler(), http.MethodPost, path, tokenMain, key("page"), body), http.StatusBadRequest, ClassInvalid)
+	}
+	wantProblem(t, do(t, b.Handler(), http.MethodPut, path+"/d1", tokenMain, nil,
+		strings.Replace(pageEditBody, `"chat_id":"chat-alice",`, "", 1)), http.StatusBadRequest, ClassInvalid)
+	wantProblem(t, do(t, b.Handler(), http.MethodPut, path+"/d1", tokenMain, nil,
+		strings.Replace(pageEditBody, "HighErrorRate", strings.Repeat("é", 501), 1)), http.StatusBadRequest, ClassInvalid)
+	if len(m.recorded()) != 0 {
+		t.Fatal("the messenger received an invalid Page")
+	}
+	b, _, _, _ = newTestBridge(t, func(c *Config) { c.Capabilities.Buttons = nil })
+	wantProblem(t, do(t, b.Handler(), http.MethodPost, path, tokenMain, key("page"), pageBody), http.StatusBadRequest, ClassInvalid)
+	plain := strings.Replace(pageBody, pageButtons+",", "", 1)
+	plain = strings.Replace(plain, "Route API · Team SRE", `Route API · Team SRE\nOpen in Muster to act.`, 1)
+	plain = strings.Replace(plain, `"Route API · Team SRE"]`, `"Route API · Team SRE","Open in Muster to act."]`, 1)
+	plain = strings.TrimSuffix(plain, "}") + `,"Layout":null}`
+	if rec := do(t, b.Handler(), http.MethodPost, path, tokenMain, key("page"), plain); rec.Code != http.StatusCreated {
+		t.Fatalf("Page without buttons answered %d %s", rec.Code, rec.Body)
+	} else if decodeJSON(t, rec.Body.Bytes())["chat_id"] != "chat-alice" {
+		t.Fatal("a stray Layout key turned the Page into an Account link code")
 	}
 }
 

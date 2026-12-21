@@ -335,8 +335,37 @@ func TestDescribeSchemaErrorOf2020Messages(t *testing.T) {
 	}
 }
 
-// The protocol defines one reason, edit_window_closed, and only for gone; any other reason a messenger gives is
-// dropped from the answer and logged as a mistake of the bridge.
+func TestForbiddenReasonsOnlyForPages(t *testing.T) {
+	const send = "/v1/direct-messages"
+	for _, tt := range []struct {
+		name, method, path, body string
+		reason, want             ProblemReason
+	}{
+		{"blocked", http.MethodPost, send, pageBody, ReasonBotBlocked, "bot_blocked"},
+		{"unavailable", http.MethodPost, send, pageBody, ReasonAccountUnavailable, "account_unavailable"},
+		{"edit", http.MethodPut, send + "/d1", pageEditBody, ReasonBotBlocked, "bot_blocked"},
+		{"unknown", http.MethodPost, send, pageBody, "other", ""},
+		{"wrong class", http.MethodPost, send, pageBody, ReasonEditWindowClosed, ""},
+		{"code", http.MethodPost, send, dmBody, ReasonAccountUnavailable, ""},
+		{"channel", http.MethodPost, "/v1/messages", postBody, ReasonBotBlocked, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			b, m, _, logs := newTestBridge(t, nil)
+			m.err = ForbiddenError("Refused "+tokenMain, tt.reason, ReasonAccountUnavailable)
+			rec := do(t, b.Handler(), tt.method, tt.path, tokenMain, key("k1"), tt.body)
+			p := wantProblem(t, rec, http.StatusForbidden, ClassForbidden)
+			if detailOf(p) != "Refused [redacted]" || (p.Reason == nil) != (tt.want == "") ||
+				(p.Reason != nil && *p.Reason != tt.want) {
+				t.Fatalf("problem %s", rec.Body)
+			}
+			if tt.want != "" && logs.String() != "" {
+				t.Fatalf("logged a valid reason: %s", logs)
+			}
+		})
+	}
+}
+
+// A reason the protocol does not define for this answer is dropped and logged as a mistake of the bridge.
 func TestUndefinedReasonIsNotSent(t *testing.T) {
 	b, m, _, logs := newTestBridge(t, nil)
 	m.edit = func(string, string, MessageContent) (MessageEdited, error) {

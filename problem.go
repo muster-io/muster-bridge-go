@@ -34,9 +34,14 @@ const (
 	ClassInvalid = Class(ErrorClassInvalid)
 )
 
-// ReasonEditWindowClosed tells Muster that an edit failed as gone because the messenger allows no edits to a message
-// that old, while the message itself still exists; Muster then posts a new Root message.
-const ReasonEditWindowClosed = ProblemReasonEditWindowClosed
+const (
+	// ReasonEditWindowClosed means the message still exists but is too old to edit.
+	ReasonEditWindowClosed = ProblemReasonEditWindowClosed
+	// ReasonBotBlocked means the person blocked the bot that tried to Page them.
+	ReasonBotBlocked = ProblemReason(DirectMessageProblemReasonBotBlocked)
+	// ReasonAccountUnavailable means the account the bot tried to Page is unavailable.
+	ReasonAccountUnavailable = ProblemReason(DirectMessageProblemReasonAccountUnavailable)
+)
 
 // Error is an answer of the messenger that the bridge classifies for Muster. A Messenger method returns one to answer
 // its class; any other error is answered as transient, with a generic detail.
@@ -50,8 +55,8 @@ type Error struct {
 	RetryAfter time.Duration
 	// Scope is what the wait of ClassRateLimited holds: ProblemScopeChannel (the default) or ProblemScopeBot.
 	Scope ProblemScope
-	// Reason is ReasonEditWindowClosed on a ClassGone answer to an edit when the message is too old to edit; empty
-	// otherwise. The library sends no other reason, and logs one as a mistake of the bridge.
+	// Reason is ReasonEditWindowClosed for ClassGone, or ReasonBotBlocked or ReasonAccountUnavailable for a
+	// ClassForbidden answer to a Page. Leave it empty for other refusals.
 	Reason ProblemReason
 }
 
@@ -88,9 +93,13 @@ func GoneError(detail string, reason ...ProblemReason) *Error {
 }
 
 // ForbiddenError says that the channel does not exist, the bot lacks the rights there, or the person blocked the bot.
-// A channel that does not exist is forbidden, never gone.
-func ForbiddenError(detail string) *Error {
-	return &Error{Class: ClassForbidden, Detail: detail}
+// For a Page, give [ReasonBotBlocked] or [ReasonAccountUnavailable] when known. Only the first reason is used.
+func ForbiddenError(detail string, reason ...ProblemReason) *Error {
+	e := &Error{Class: ClassForbidden, Detail: detail}
+	if len(reason) > 0 {
+		e.Reason = reason[0]
+	}
+	return e
 }
 
 // InvalidError says that the request cannot succeed as sent: too long, malformed, an unknown id.
@@ -130,6 +139,7 @@ var (
 		opCheckChannel:      {ClassForbidden, ClassRateLimited, ClassTransient},
 		opFindUsers:         {ClassInvalid, ClassRateLimited, ClassTransient},
 		opSendDirectMessage: {ClassInvalid, ClassForbidden, ClassRateLimited, ClassTransient},
+		opEditDirectMessage: {ClassInvalid, ClassForbidden, ClassGone, ClassRateLimited, ClassTransient},
 		opAnswerEvent:       {ClassInvalid, ClassGone, ClassRateLimited, ClassTransient},
 		opPollEvents:        {ClassInvalid, ClassRateLimited, ClassTransient},
 		opSendNotification:  {ClassInvalid, ClassForbidden, ClassRateLimited, ClassTransient},
@@ -176,6 +186,17 @@ func (b *Bridge) writeProblem(w http.ResponseWriter, status int, e *Error, secre
 		body.Reason = new(ReasonEditWindowClosed)
 	}
 	writeJSON(w, status, "application/problem+json", mustMarshal(body))
+}
+
+// Only a direct message has a different problem for 403, and only a Page may give a reason.
+func (c *call) writeDirectForbidden(detail string, reason *DirectMessageProblemReason) {
+	writeJSON(c.w, http.StatusForbidden, "application/problem+json", mustMarshal(DirectMessageProblem{
+		Class:  new(ErrorClassForbidden),
+		Status: new(http.StatusForbidden),
+		Title:  new(classTitle[ClassForbidden]),
+		Detail: presentOrNil(cutRunes(c.b.redact(detail, c.note.secrets...), maxDetail)),
+		Reason: reason,
+	}))
 }
 
 // writeUnauthorized answers a request without a bot's token, as the Unauthorized answer of the specification.
