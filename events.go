@@ -37,8 +37,10 @@ type Press struct {
 	// UpdateID is the messenger's own id of the update, "" when it has none; an update reported twice with the same
 	// id is queued once.
 	UpdateID string
-	// MessageID is the message the button belongs to: a Root message or a Thread reply.
+	// MessageID is the message the button belongs to: a Root message, a Thread reply or a Page.
 	MessageID string
+	// DirectChatId is the ChatId returned by SendDirectMessage for a Page. Leave it empty for channel messages.
+	DirectChatId string //nolint:revive // keep the protocol's PressEvent.DirectChatId spelling on both sides of a press
 	// User is the person who pressed.
 	User Person
 	// Data is the button's data, unchanged.
@@ -69,7 +71,7 @@ type ThreadMessage struct {
 	Chat string
 }
 
-// MessageDeleted is the deletion of a message of the bot in the messenger.
+// MessageDeleted is the deletion of a message of the bot in a channel.
 type MessageDeleted struct {
 	// UpdateID is the messenger's own id of the update, "" when it has none.
 	UpdateID string
@@ -99,15 +101,17 @@ type ReportedEvent struct {
 	Type EventType
 	// MessageID is the message of a press or a Thread message.
 	MessageID string
+	// DirectChatId is set only for a press on a Page. Answer the person privately, never in a Thread.
+	DirectChatId string //nolint:revive // match Press.DirectChatId and the protocol's PressEvent.DirectChatId
 	// ThreadRef is the thread_ref of a Thread message, "" for none.
 	ThreadRef  string
 	User       Person
 	Chat       string
 	OccurredAt time.Time
-	// NotificationID and Data are those of an acknowledged notification, of the type
-	// EventTypeNotificationAcknowledged: the id that SendNotification answered and the notification's action data.
+	// NotificationID is the id that SendNotification answered for an acknowledged notification.
 	NotificationID string
-	Data           string
+	// Data is the action data of a press or an acknowledged notification.
+	Data string
 }
 
 var (
@@ -128,7 +132,9 @@ const (
 )
 
 // Press reports a press. It returns once the event is queued; pushes happen in the background, so a bridge confirms
-// the press to its messenger within its deadline independently of Muster. The bridge must offer buttons.
+// the press to its messenger within its deadline independently of Muster. The bridge must offer buttons and,
+// for a press with DirectChatId, Pages. The chat, message and person ids of such a press each need
+// 1 to 512 Unicode code points in valid UTF-8 with no NUL.
 func (b *Bridge) Press(ctx context.Context, bot string, p Press) error {
 	if _, ok := b.bots[bot]; !ok {
 		return ErrUnknownBot
@@ -143,6 +149,15 @@ func (b *Bridge) Press(ctx context.Context, bot string, p Press) error {
 		return fmt.Errorf("%w: message_id is empty", ErrInvalidEvent)
 	}
 	ev := PressEvent{Type: string(EventTypePress), MessageId: p.MessageID, User: fitPerson(p.User), Data: p.Data}
+	if p.DirectChatId != "" {
+		if !offersPages(b.info.Capabilities) {
+			return fmt.Errorf("%w: a direct press needs capabilities.direct_messages.pages", ErrNotOffered)
+		}
+		if !validDirectID(p.DirectChatId) || !validDirectID(p.MessageID) || !validDirectID(p.User.ExternalId) {
+			return fmt.Errorf("%w: a direct press needs valid direct_chat_id, message_id and user.external_id values", ErrInvalidEvent)
+		}
+		ev.DirectChatId = &p.DirectChatId
+	}
 	return b.report(ctx, bot, EventTypePress, p.UpdateID, p.At, p.Chat, func(id string, at time.Time) any {
 		ev.Id, ev.OccurredAt = id, at
 		return ev
@@ -175,7 +190,8 @@ func (b *Bridge) ThreadMessage(ctx context.Context, bot string, m ThreadMessage)
 	})
 }
 
-// MessageDeleted reports the deletion of a message of the bot. The bridge must offer deletion_events.
+// MessageDeleted reports a deletion in a channel. The bridge must offer deletion_events. Never report a deleted
+// direct message here, even if its id matches a channel message. Return [GoneError] on an edit of the missing Page.
 func (b *Bridge) MessageDeleted(ctx context.Context, bot string, m MessageDeleted) error {
 	if _, ok := b.bots[bot]; !ok {
 		return ErrUnknownBot
@@ -292,13 +308,14 @@ func (b *Bridge) eventID(bot string, t EventType, updateID string) (string, erro
 
 // eventMembers are the members of a stored event that ReportedEvent and the redaction need.
 type eventMembers struct {
-	ID         string    `json:"id"`
-	Type       EventType `json:"type"`
-	OccurredAt time.Time `json:"occurred_at"`
-	MessageID  string    `json:"message_id"`
-	ThreadRef  *string   `json:"thread_ref"`
-	User       Person    `json:"user"`
-	Token      string    `json:"token"`
+	ID           string    `json:"id"`
+	Type         EventType `json:"type"`
+	OccurredAt   time.Time `json:"occurred_at"`
+	MessageID    string    `json:"message_id"`
+	DirectChatID string    `json:"direct_chat_id"`
+	ThreadRef    *string   `json:"thread_ref"`
+	User         Person    `json:"user"`
+	Token        string    `json:"token"`
 
 	NotificationID string `json:"notification_id"`
 	Data           string `json:"data"`
@@ -399,7 +416,7 @@ func (c *call) answerEvent() (any, error) {
 		c.note.secrets = append(c.note.secrets, m.Token)
 	}
 	ev := ReportedEvent{ID: stored.ID, Type: stored.Type, MessageID: m.MessageID, User: m.User, Chat: stored.Chat,
-		OccurredAt: m.OccurredAt, NotificationID: m.NotificationID, Data: m.Data}
+		DirectChatId: m.DirectChatID, OccurredAt: m.OccurredAt, NotificationID: m.NotificationID, Data: m.Data}
 	if m.ThreadRef != nil {
 		ev.ThreadRef = *m.ThreadRef
 	}
@@ -411,6 +428,10 @@ func (c *call) answerEvent() (any, error) {
 	}
 	if err != nil {
 		return nil, err
+	}
+	if ev.DirectChatId != "" && shown != AnswerShownShownAsDirect &&
+		shown != AnswerShownShownAsPopup && shown != AnswerShownShownAsEphemeral {
+		return nil, errors.New("the answer to a press on a direct message must be private")
 	}
 	return AnswerShown{ShownAs: shown, Replayed: false}, nil
 }

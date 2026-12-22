@@ -40,6 +40,8 @@ type Messenger interface {
 	// cannot post, edit and reply there.
 	CheckChannel(ctx context.Context, bot, channelID string) (string, error)
 	// AnswerEvent shows text to whoever caused the event, which the bridge reported, and returns where it was shown.
+	// For a press with DirectChatId, keep the answer private. If a pop-up or ephemeral answer is unavailable,
+	// answer in the direct chat with event.User and return AnswerShownShownAsDirect.
 	AnswerEvent(ctx context.Context, bot string, event ReportedEvent, text string) (AnswerShownShownAs, error)
 }
 
@@ -51,8 +53,18 @@ type UserFinder interface {
 
 // DirectMessenger is the Messenger's direct messages, which Capabilities.DirectMessages needs.
 type DirectMessenger interface {
-	// SendDirectMessage sends a direct message from the bot, opening the direct chat if needed.
+	// SendDirectMessage sends an Account link code, or a Page when in.Layout is present. For a Page, keep the
+	// buttons' data for Press and return the direct chat's ChatId as well as the MessageId. Both ids must
+	// be valid UTF-8 with 1 to 512 Unicode code points and no NUL.
 	SendDirectMessage(ctx context.Context, bot string, in DirectMessageInput) (DirectMessageSent, error)
+}
+
+// DirectMessageEditor edits Pages. Capabilities.DirectMessages.Pages needs this and [DirectMessenger].
+type DirectMessageEditor interface {
+	// EditDirectMessage replaces the Page in the chat named by in.ChatId and removes its buttons. Where possible,
+	// edit without notifying the person again.
+	// Repeating an edit succeeds. Return [GoneError] for a missing Page.
+	EditDirectMessage(ctx context.Context, bot, messageID string, in EditDirectMessageInput) error
 }
 
 // Deleter is the Messenger's deletion of the bot's messages, which Capabilities.Delete needs.
@@ -129,6 +141,7 @@ type Bridge struct {
 	gateway   Gateway
 	finder    UserFinder
 	dm        DirectMessenger
+	dmEditor  DirectMessageEditor
 	deleter   Deleter
 	store     Store
 	log       *slog.Logger
@@ -242,6 +255,7 @@ func New(cfg Config, m Messenger) (*Bridge, error) {
 	}
 	b.finder, _ = m.(UserFinder)
 	b.dm, _ = m.(DirectMessenger)
+	b.dmEditor, _ = m.(DirectMessageEditor)
 	b.deleter, _ = m.(Deleter)
 	if b.store == nil {
 		b.store = NewMemoryStore()
@@ -344,6 +358,11 @@ func (b *Bridge) Close(ctx context.Context) error {
 	}
 }
 
+func offersPages(c Capabilities) bool {
+	d := c.DirectMessages
+	return d != nil && d.Pages != nil && *d.Pages
+}
+
 func checkFeatures(cfg Config, m Messenger) []error {
 	var errs []error
 	if lookup := cfg.UserLookup; lookup != "" && lookup != InfoUserLookupNone {
@@ -355,6 +374,10 @@ func checkFeatures(cfg Config, m Messenger) []error {
 		if _, ok := m.(DirectMessenger); !ok {
 			errs = append(errs, errors.New("bridge: capabilities.direct_messages needs a Messenger that implements "+
 				"DirectMessenger"))
+		}
+		if _, ok := m.(DirectMessageEditor); offersPages(cfg.Capabilities) && !ok {
+			errs = append(errs, errors.New("bridge: capabilities.direct_messages.pages needs a Messenger that "+
+				"implements DirectMessageEditor"))
 		}
 	}
 	if cfg.Capabilities.Delete != nil {

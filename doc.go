@@ -47,6 +47,7 @@
 //   - postMessage, editMessage, replyInThread, checkChannel and answerEvent call the [Messenger].
 //   - findUsers calls [UserFinder], served when Config.UserLookup is not InfoUserLookupNone.
 //   - sendDirectMessage calls [DirectMessenger], served with Capabilities.DirectMessages.
+//   - editDirectMessage calls [DirectMessageEditor], served with Capabilities.DirectMessages.Pages.
 //   - deleteMessage calls [Deleter], served with Capabilities.Delete. A message that is gone is deleted: 204.
 //   - pollEvents answers the queued events, served when Config.EventDelivery has poll (the default).
 //
@@ -54,7 +55,7 @@
 // interface the Messenger lacks.
 //
 // Before it calls the Messenger, the library refuses as 400 invalid a request that does not match the specification
-// (except for a layout that alone does not match: see Layout),
+// (except for a layout that alone does not match on a Root or test message, see Layout),
 // a request body over 4 MiB, a body longer than Limits.MaxBodyLength characters, buttons sent to a bridge without
 // buttons, more buttons than MaxPerMessage and button data longer than DataMaxBytes. It checks every answer of the
 // Messenger against the specification too; one that does not match is logged and answered as transient.
@@ -131,6 +132,27 @@
 // none, and a Layout without it, from an earlier version of Muster, is in the order fields, text, labels, alerts. An
 // Order that names another block, or not each of the four once, does not match the specification, so the Layout is
 // dropped as above and the Messenger never sees that Order.
+//
+// # Pages by direct message
+//
+// A [DirectMessenger] alone can send Account link codes and omit ChatId in the answer. Setting
+// Capabilities.DirectMessages.Pages to new(true) declares direct_messages.pages and promises to send and edit
+// Pages and handle presses when buttons are offered. [New] then requires [DirectMessageEditor] as well.
+//
+// [DirectMessenger.SendDirectMessage] receives a Page when [DirectMessageInput.Layout] is present. Render the
+// CommonMark Body or use the plain text from Layout. Show the supplied Buttons and retain each button's Data.
+// Return both MessageId and a non-empty ChatId. A repeated Idempotency-Key gets the first pair of ids.
+// For a refused Page, [ForbiddenError] takes [ReasonBotBlocked] or [ReasonAccountUnavailable] when known.
+//
+// Report a button press with [Bridge.Press], passing the message id, the person who pressed, the unchanged
+// button data in [Press.Data] and the returned chat id in [Press.DirectChatId]. Polling and push both carry
+// direct_chat_id. [Press.Chat] stays local. When [ReportedEvent.DirectChatId] is set, [Messenger.AnswerEvent]
+// must keep the answer private. If a pop-up or ephemeral answer is unavailable, use the direct chat with the
+// person who pressed and return [AnswerShownShownAsDirect]. Only channel presses fall back to the Thread.
+//
+// [DirectMessageEditor.EditDirectMessage] replaces the text and layout in the given chat and removes all buttons.
+// Edit without notifying where the messenger allows it. Repeating an edit succeeds. Return [GoneError] for a
+// deleted Page. Use [Bridge.MessageDeleted] only for channel messages.
 //
 // # Mentions
 //

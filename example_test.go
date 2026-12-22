@@ -463,6 +463,112 @@ func Example_layout() {
 	// Open in Muster: https://muster.example.org/alert-groups/42
 }
 
+// inbox is a messenger's direct chat with one person, whose user id doubles as the chat id.
+type inbox struct {
+	person   string
+	messages []bridge.DirectMessageInput
+}
+
+func (i *inbox) SendDirectMessage(_ context.Context, _ string, in bridge.DirectMessageInput) (bridge.DirectMessageSent, error) {
+	if in.UserExternalId != i.person && in.Layout != nil {
+		return bridge.DirectMessageSent{}, bridge.ForbiddenError("Unknown person.", bridge.ReasonAccountUnavailable)
+	}
+	if in.UserExternalId != i.person {
+		return bridge.DirectMessageSent{}, bridge.ForbiddenError("Unknown person.")
+	}
+	i.messages = append(i.messages, in)
+	return bridge.DirectMessageSent{ChatId: new(i.person), MessageId: strconv.Itoa(len(i.messages))}, nil
+}
+
+func (i *inbox) EditDirectMessage(_ context.Context, _, id string, in bridge.EditDirectMessageInput) error {
+	number, err := strconv.Atoi(id)
+	if err != nil || number < 1 || number > len(i.messages) || in.ChatId != i.person {
+		return bridge.GoneError("No such Page.")
+	}
+	m := &i.messages[number-1]
+	m.Body, m.Layout, m.Buttons = in.Body, &in.Layout, nil
+	return nil
+}
+
+// The messenger shows plain text. The edit has one more notice before the title, the change of status.
+func renderPage(m bridge.DirectMessageInput) string {
+	l := m.Layout
+	if l == nil {
+		return m.Body
+	}
+	before := 2
+	if l.Status.Key != bridge.LayoutStatusKeyFiring {
+		before++
+	}
+	if len(l.Notices) < before || len(l.Links) != 1 {
+		return m.Body
+	}
+	lines := append([]string{}, l.Notices[:before]...)
+	lines = append(lines, l.Title, l.Links[0].Label+" "+l.Links[0].Url)
+	lines = append(lines, l.Notices[before:]...)
+	if m.Buttons != nil {
+		for _, button := range *m.Buttons {
+			lines = append(lines, "["+button.Label+"]")
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// With direct_messages.pages the bridge receives a layout and, if offered, buttons. It keeps each button's
+// Data for a press. The edit replaces the Page in the same chat and removes its buttons.
+func Example_directMessagePage() {
+	ctx := context.Background()
+	chat := &inbox{person: "alice"}
+	const heading = "Page · critical"
+	const step = "Step 1 of the chain SRE · important"
+	const route = "Route API · Team SRE"
+	const link = "https://muster.example.org/alert-groups/42"
+	const tail = step + "\nHighErrorRate\n[#42](" + link + ")\n" + route
+	layout := bridge.Layout{
+		Number: 42, Title: "HighErrorRate", Status: bridge.LayoutStatus{Key: bridge.LayoutStatusKeyFiring, Word: "Firing"},
+		Notices: []string{heading, step, route}, Links: []bridge.LayoutLink{{Label: "#42", Url: link}},
+		Order:  &[]bridge.LayoutBlock{"fields", "text", "labels", "alerts"},
+		Fields: []bridge.LayoutField{}, Labels: []bridge.LayoutLabel{}, Assignees: []bridge.LayoutPerson{},
+	}
+	sent, err := chat.SendDirectMessage(ctx, "main", bridge.DirectMessageInput{
+		UserExternalId: "alice", Body: heading + "\n" + tail, Layout: &layout,
+		Buttons: &[]bridge.Button{
+			{Label: "Acknowledge", Style: bridge.ButtonStylePrimary, Data: "ack.1.signed"},
+			{Label: "Snooze 1h", Style: bridge.ButtonStyleNeutral, Data: "snooze.1.signed"},
+		},
+	})
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(renderPage(chat.messages[0]))
+
+	const change = "Acknowledged by Alice at 03:21"
+	edited := layout
+	edited.Status = bridge.LayoutStatus{Key: bridge.LayoutStatusKeyAcknowledged, Word: "Acknowledged"}
+	edited.Notices = []string{heading, change, step, route}
+	err = chat.EditDirectMessage(ctx, "main", sent.MessageId, bridge.EditDirectMessageInput{
+		ChatId: *sent.ChatId, Body: heading + "\n" + change + "\n" + tail, Layout: edited,
+	})
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(renderPage(chat.messages[0]))
+	// Output:
+	// Page · critical
+	// Step 1 of the chain SRE · important
+	// HighErrorRate
+	// #42 https://muster.example.org/alert-groups/42
+	// Route API · Team SRE
+	// [Acknowledge]
+	// [Snooze 1h]
+	// Page · critical
+	// Acknowledged by Alice at 03:21
+	// Step 1 of the chain SRE · important
+	// HighErrorRate
+	// #42 https://muster.example.org/alert-groups/42
+	// Route API · Team SRE
+}
+
 // pager is a gateway that keeps the notifications it was asked to send: a whole Gateway in a few lines.
 type pager struct {
 	mu   sync.Mutex

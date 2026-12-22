@@ -282,7 +282,15 @@ func (m *fakeMessenger) SendDirectMessage(ctx context.Context, bot string, in Di
 	if m.dm != nil {
 		return m.dm(bot, in)
 	}
+	if in.Layout != nil {
+		return DirectMessageSent{MessageId: "d1", ChatId: new("chat-alice")}, nil
+	}
 	return DirectMessageSent{MessageId: "d1"}, nil
+}
+
+func (m *fakeMessenger) EditDirectMessage(ctx context.Context, bot, id string, in EditDirectMessageInput) error {
+	m.record(ctx, fakeCall{method: "EditDirectMessage", bot: bot, id: id, in: in})
+	return m.err
 }
 
 func (m *fakeMessenger) DeleteMessage(ctx context.Context, bot, id string) error {
@@ -332,7 +340,7 @@ func allCapabilities() Capabilities {
 		Buttons: &Capabilities_Buttons{MaxPerMessage: 3, MaxPerRow: 3, DataMaxBytes: 64,
 			Styles: []ButtonStyle{ButtonStylePrimary, ButtonStyleDanger}},
 		ThreadMessages: new(CapabilitiesThreadMessagesAll),
-		DirectMessages: &Capabilities_DirectMessages{BotCanStart: true},
+		DirectMessages: &Capabilities_DirectMessages{BotCanStart: true, Pages: new(true)},
 		PrivateAnswers: &[]CapabilitiesPrivateAnswers{CapabilitiesPrivateAnswersEphemeral},
 		NativeMentions: new(true),
 		QuietMessages:  new(true),
@@ -476,7 +484,8 @@ func TestNewInfoWithEveryMember(t *testing.T) {
 		t.Fatalf("info = %v", info)
 	}
 	caps := info["capabilities"].(map[string]any)
-	if caps["delete"].(map[string]any)["max_age_seconds"] != nil || caps["deletion_events"] != true {
+	if caps["delete"].(map[string]any)["max_age_seconds"] != nil || caps["deletion_events"] != true ||
+		caps["direct_messages"].(map[string]any)["pages"] != true {
 		t.Fatalf("capabilities = %v", caps)
 	}
 }
@@ -545,6 +554,7 @@ func TestNewRefusesFeaturesWithoutInterfaces(t *testing.T) {
 	for _, w := range []string{
 		`user_lookup "login" needs a Messenger that implements UserFinder`,
 		"capabilities.direct_messages needs a Messenger that implements DirectMessenger",
+		"capabilities.direct_messages.pages needs a Messenger that implements DirectMessageEditor",
 		"capabilities.delete needs a Messenger that implements Deleter",
 	} {
 		if !strings.Contains(err.Error(), w) {
@@ -557,6 +567,42 @@ func TestNewRefusesFeaturesWithoutInterfaces(t *testing.T) {
 		t.Fatalf("New refused a bridge without those features: %v", err)
 	}
 	_ = b.Close(context.Background())
+}
+
+func TestDirectMessengerWithoutEditor(t *testing.T) {
+	m := &fakeMessenger{}
+	legacy := struct {
+		Messenger
+		DirectMessenger
+	}{m, m}
+	cfg := testConfig(newFakeClock(), io.Discard)
+	cfg.Capabilities = Capabilities{DirectMessages: &Capabilities_DirectMessages{BotCanStart: true}}
+	cfg.UserLookup = InfoUserLookupNone
+	b, err := New(cfg, legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = b.Close(context.Background()) }()
+	h := b.Handler()
+	info := do(t, h, http.MethodGet, "/v1/info", tokenMain, nil, "")
+	if !strings.Contains(info.Body.String(), `"direct_messages":{"bot_can_start":true}`) {
+		t.Fatalf("info = %s", info.Body)
+	}
+	rec := do(t, h, http.MethodPost, "/v1/direct-messages", tokenMain, key("code"), dmBody)
+	if rec.Code != http.StatusCreated || rec.Body.String() != `{"message_id":"d1","replayed":false}` {
+		t.Fatalf("code answered %d %s", rec.Code, rec.Body)
+	}
+	wantProblem(t, do(t, h, http.MethodPost, "/v1/direct-messages", tokenMain, key("page"), pageBody),
+		http.StatusBadRequest, ClassInvalid)
+	wantProblem(t, do(t, h, http.MethodPut, "/v1/direct-messages/d1", tokenMain, nil, pageEditBody),
+		http.StatusNotFound, ClassInvalid)
+	if m.count("SendDirectMessage") != 1 {
+		t.Fatal("a Page reached the code-only messenger")
+	}
+	cfg.Capabilities.DirectMessages.Pages = new(true)
+	if _, err := New(cfg, legacy); err == nil || !strings.Contains(err.Error(), "DirectMessageEditor") {
+		t.Fatalf("New with Pages and no editor = %v", err)
+	}
 }
 
 func TestNewRefusesNilMessenger(t *testing.T) {

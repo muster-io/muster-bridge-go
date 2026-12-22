@@ -174,6 +174,7 @@ func TestRequestsAndAnswersMatchSpec(t *testing.T) {
 				User: Person{ExternalId: "u-bob", DisplayName: "Bob"}, Text: "ack"}),
 			b.DirectMessage(ctx, "main", DirectMessage{UpdateID: "4", User: alice, Text: linkToken}),
 			b.MessageDeleted(ctx, "main", MessageDeleted{UpdateID: "5", MessageID: "m1"}),
+			b.Press(ctx, "main", Press{UpdateID: "6", MessageID: "d1", DirectChatId: "chat-alice", User: alice, Data: "ack"}),
 		} {
 			if err != nil {
 				t.Fatal(err)
@@ -292,6 +293,11 @@ func TestRequestsAndAnswersMatchSpec(t *testing.T) {
 			status: 500},
 
 		{name: "201", op: opSendDirectMessage, method: http.MethodPost, path: dm, body: dmBody, status: 201},
+		{name: "201 Page", op: opSendDirectMessage, method: http.MethodPost, path: dm, body: pageBody, status: 201},
+		{name: "201 Page replay", op: opSendDirectMessage, method: http.MethodPost, path: dm, body: pageBody,
+			setup: replay(dm, pageBody), status: 201},
+		{name: "403 Page", op: opSendDirectMessage, method: http.MethodPost, path: dm, body: pageBody,
+			err: ForbiddenError("Bot blocked.", ReasonBotBlocked), status: 403},
 		{name: "400", op: opSendDirectMessage, method: http.MethodPost, path: dm, body: `{"body":""}`, status: 400,
 			invalid: true},
 		{name: "401", op: opSendDirectMessage, method: http.MethodPost, path: dm, body: dmBody, token: "wrong",
@@ -302,6 +308,20 @@ func TestRequestsAndAnswersMatchSpec(t *testing.T) {
 			status: 429},
 		{name: "500", op: opSendDirectMessage, method: http.MethodPost, path: dm, body: dmBody, err: broken,
 			status: 500},
+
+		{name: "204", op: opEditDirectMessage, method: http.MethodPut, path: dm + "/d1", body: pageEditBody, status: 204},
+		{name: "400", op: opEditDirectMessage, method: http.MethodPut, path: dm + "/d1",
+			body: `{"chat_id":"chat-alice","body":"updated"}`, status: 400, invalid: true},
+		{name: "401", op: opEditDirectMessage, method: http.MethodPut, path: dm + "/d1", body: pageEditBody,
+			token: "wrong", status: 401},
+		{name: "403", op: opEditDirectMessage, method: http.MethodPut, path: dm + "/d1", body: pageEditBody,
+			err: ForbiddenError("Account unavailable.", ReasonAccountUnavailable), status: 403},
+		{name: "404", op: opEditDirectMessage, method: http.MethodPut, path: dm + "/d1", body: pageEditBody,
+			err: gone, status: 404},
+		{name: "429", op: opEditDirectMessage, method: http.MethodPut, path: dm + "/d1", body: pageEditBody,
+			err: limited, status: 429},
+		{name: "500", op: opEditDirectMessage, method: http.MethodPut, path: dm + "/d1", body: pageEditBody,
+			err: broken, status: 500},
 
 		{name: "200", op: opAnswerEvent, method: http.MethodPost, path: answers, body: answerBody(id), status: 200},
 		{name: "400", op: opAnswerEvent, method: http.MethodPost, path: answers, body: `{"text":""}`, status: 400,
@@ -506,6 +526,7 @@ func TestPushesMatchSpec(t *testing.T) {
 		b.ThreadMessage(ctx, "main", ThreadMessage{UpdateID: "3", MessageID: "m1", ThreadRef: "t", User: alice}),
 		b.DirectMessage(ctx, "main", DirectMessage{UpdateID: "4", User: alice, Text: linkToken}),
 		b.MessageDeleted(ctx, "main", MessageDeleted{UpdateID: "5", MessageID: "m1"}),
+		b.Press(ctx, "main", Press{UpdateID: "6", MessageID: "d1", DirectChatId: "chat-alice", User: alice, Data: "ack"}),
 	} {
 		if err != nil {
 			t.Fatal(err)
@@ -516,7 +537,7 @@ func TestPushesMatchSpec(t *testing.T) {
 	route := &routers.Route{Spec: doc, Path: "bridgeEvent", PathItem: item, Method: http.MethodPost,
 		Operation: item.Post}
 	types := map[string]bool{}
-	for range 6 {
+	for range 7 {
 		p := rc.next()
 		r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/callbacks/bridge/c1", bytes.NewReader(p.body))
 		r.Header = p.header

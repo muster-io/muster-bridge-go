@@ -41,6 +41,7 @@ const (
 	opCheckChannel      = "checkChannel"
 	opFindUsers         = "findUsers"
 	opSendDirectMessage = "sendDirectMessage"
+	opEditDirectMessage = "editDirectMessage"
 	opAnswerEvent       = "answerEvent"
 	opPollEvents        = "pollEvents"
 	opSendNotification  = "sendNotification"
@@ -93,6 +94,9 @@ var operations = []*operation{
 		asReplay: replayOf(func(a *DirectMessageSent) { a.Replayed = true }),
 		served:   messengerOnly(func(b *Bridge) bool { return b.info.Capabilities.DirectMessages != nil }),
 		run:      (*call).sendDirectMessage},
+	{id: opEditDirectMessage, method: http.MethodPut, path: "/v1/direct-messages/{message_id}", status: http.StatusNoContent,
+		served: messengerOnly(func(b *Bridge) bool { return offersPages(b.info.Capabilities) }),
+		run:    (*call).editDirectMessage},
 	{id: opSendNotification, method: http.MethodPost, path: "/v1/notifications", status: http.StatusCreated,
 		asReplay: replayOf(func(a *NotificationSent) { a.Replayed = true }), run: (*call).sendNotification},
 	{id: opAnswerEvent, method: http.MethodPost, path: "/v1/answers", status: http.StatusOK,
@@ -327,6 +331,7 @@ type call struct {
 	claimID string
 	claimed bool
 	saved   bool
+	page    bool
 }
 
 // refusal is an answer of the library itself, written as it is.
@@ -456,9 +461,8 @@ func (c *call) read() bool {
 	return true
 }
 
-// withoutLayout is the body of a message without a layout key, for the operations that carry one. With exact, the
-// key "layout" goes too: a layout that does not match the specification is dropped and the message goes on, because
-// a bridge that ignores layout is unaffected. Without it only the spellings other than "layout" go, because
+// withoutLayout strips a bad layout from a channel message only. A Page needs its layout to distinguish it
+// from an Account link code. Without exact only the spellings other than "layout" go, because
 // json.Unmarshal matches keys without regard to case and would decode a stray "Layout" that nothing has checked.
 func (c *call) withoutLayout(body []byte, exact bool) ([]byte, bool) {
 	if c.op.id != opPostMessage && c.op.id != opEditMessage {
@@ -503,10 +507,50 @@ func (b *Bridge) validateRequest(ctx context.Context, op *operation, r *http.Req
 	})
 }
 
+// Keep only the fields the schema checked before encoding/json can match an unknown spelling to a struct field.
+// This also protects the event_id that determines who receives an answer.
+func keepExactFields(value any, schema *openapi3.Schema) {
+	switch v := value.(type) {
+	case map[string]any:
+		properties := schema.Properties
+		for _, variant := range schema.OneOf { // layout.owner and layout.alerts are an object or null
+			if variant.Value.Properties != nil {
+				properties = variant.Value.Properties
+				break
+			}
+		}
+		for name, field := range v {
+			if ref := properties[name]; ref != nil {
+				keepExactFields(field, ref.Value)
+			} else {
+				delete(v, name)
+			}
+		}
+	case []any:
+		for _, item := range v {
+			keepExactFields(item, schema.Items.Value)
+		}
+	}
+}
+
 // decode decodes the validated body into v.
 func (c *call) decode(v any) error {
-	if err := json.Unmarshal(c.body, v); err != nil {
-		return refuse(InvalidError("The request body does not match api/bridge.yaml."))
+	const mismatch = "The request body does not match api/bridge.yaml."
+	body := c.body
+	switch c.op.id {
+	case opSendDirectMessage, opEditDirectMessage, opAnswerEvent:
+		decoder := json.NewDecoder(bytes.NewReader(body))
+		decoder.UseNumber()
+		var fields map[string]any
+		if !utf8.Valid(body) || decoder.Decode(&fields) != nil || len(bytes.Trim(body[decoder.InputOffset():], " \t\r\n")) != 0 {
+			return refuse(InvalidError(mismatch))
+		}
+		request := c.b.proto.routes[c.op.id].route.Operation.RequestBody.Value
+		keepExactFields(fields, request.Content.Get("application/json").Schema.Value)
+		body = mustMarshal(fields)
+	}
+	if err := json.Unmarshal(body, v); err != nil {
+		return refuse(InvalidError(mismatch))
 	}
 	return nil
 }
@@ -557,10 +601,17 @@ func (c *call) fail(err error) {
 			c.b.writeError(c.w, TransientError(detailMessenger))
 			return
 		}
-		if e.Reason != "" && (e.Reason != ReasonEditWindowClosed || class != ClassGone) {
+		var directReason *DirectMessageProblemReason
+		if c.page && e.Class == ClassForbidden && (e.Reason == ReasonBotBlocked || e.Reason == ReasonAccountUnavailable) {
+			directReason = new(DirectMessageProblemReason(e.Reason))
+		} else if e.Reason != "" && (e.Reason != ReasonEditWindowClosed || class != ClassGone) {
 			c.log(slog.LevelError, "bridge: the messenger gave a reason the protocol does not define for this answer; "+
 				"it is not sent", slog.String("class", string(class)),
 				slog.String("reason", c.b.redact(string(e.Reason), c.note.secrets...)))
+		}
+		if class == ClassForbidden && (c.op.id == opSendDirectMessage || c.op.id == opEditDirectMessage) {
+			c.writeDirectForbidden(e.Detail, directReason)
+			return
 		}
 		if class != e.Class {
 			mapped := *e
@@ -702,12 +753,51 @@ func (c *call) findUsers() (any, error) {
 	return list, nil
 }
 
+// Muster must be able to store these ids and match them unchanged on a press and an edit.
+func validDirectID(id string) bool {
+	return id != "" && utf8.ValidString(id) && !strings.ContainsRune(id, 0) && utf8.RuneCountInString(id) <= 512
+}
+
 func (c *call) sendDirectMessage() (any, error) {
 	var in DirectMessageInput
 	if err := c.decode(&in); err != nil {
 		return nil, err
 	}
+	c.page = in.Layout != nil
+	if c.page {
+		if !offersPages(c.b.info.Capabilities) {
+			return nil, refuse(InvalidError("This bridge does not offer Pages (capabilities.direct_messages.pages)."))
+		}
+		var buttons []Button
+		if in.Buttons != nil {
+			buttons = *in.Buttons
+		}
+		if err := c.checkContent(in.Body, buttons); err != nil {
+			return nil, err
+		}
+	} else if in.Buttons != nil {
+		return nil, refuse(InvalidError("Buttons on a direct message require a Page with a layout."))
+	}
 	out, err := c.b.dm.SendDirectMessage(c.ctx, c.bot, in)
+	if err == nil && c.page && (out.ChatId == nil || !validDirectID(*out.ChatId) || !validDirectID(out.MessageId)) {
+		return nil, errors.New("the messenger's answer to a Page needs valid chat_id and message_id values")
+	}
 	out.Replayed = false
 	return out, err
+}
+
+func (c *call) editDirectMessage() (any, error) {
+	var in EditDirectMessageInput
+	if err := c.decode(&in); err != nil {
+		return nil, err
+	}
+	messageID := c.r.PathValue("message_id")
+	if !validDirectID(in.ChatId) || !validDirectID(messageID) {
+		return nil, refuse(InvalidError("Editing a Page requires valid chat_id and message_id values."))
+	}
+	if err := c.checkContent(in.Body, nil); err != nil {
+		return nil, err
+	}
+	c.page = true
+	return nil, c.b.dmEditor.EditDirectMessage(c.ctx, c.bot, messageID, in)
 }
