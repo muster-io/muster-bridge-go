@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.3](https://github.com/muster-io/muster-bridge-go/compare/v0.1.2...v0.1.3) (2026-12-22)
+
+
+### Features
+
+* add the order of the message blocks to the layout types ([#30](https://github.com/muster-io/muster-bridge-go/issues/30)) ([6a02f38](https://github.com/muster-io/muster-bridge-go/commit/6a02f3837dd82fb093950dbb5a63e776c9d478ac))
+* **bridge:** support Pages by direct message ([#34](https://github.com/muster-io/muster-bridge-go/issues/34)) ([3b4d4af](https://github.com/muster-io/muster-bridge-go/commit/3b4d4af6b950e9d869756e37b4138ef4e456d68f))
+
 ## [0.1.2](https://github.com/muster-io/muster-bridge-go/compare/v0.1.1...v0.1.2) (2026-11-17)
 
 
