@@ -294,8 +294,11 @@ func (c *chat) EditMessage(_ context.Context, bot, messageID string, in bridge.M
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	m := c.find(messageID)
-	if m == nil || m.bot != bot || m.root != "" {
+	if m == nil || m.bot != bot {
 		return bridge.MessageEdited{}, errNoMessage
+	}
+	if m.root != "" {
+		return bridge.MessageEdited{}, bridge.InvalidError("Use editThreadReply for a Thread reply.")
 	}
 	m.title, m.body, m.buttons = in.Title, rootBody(in.Body, in.Layout), in.Buttons
 	c.log.Info("minimal: message edited", "bot", bot, "message_id", messageID, "status", in.Status, "emoji", in.Emoji,
@@ -328,10 +331,15 @@ func (c *chat) EditThreadReply(_ context.Context, bot, replyID string, in bridge
 	bridge.MessageEdited, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	reply := c.find(replyID)
+	if !c.channels[in.ChannelId] {
+		return bridge.MessageEdited{}, bridge.ForbiddenError("The bot has not joined this channel.")
+	}
+	reply := c.messages[replyID]
 	if reply == nil || reply.root == "" || reply.bot != bot || reply.channel != in.ChannelId ||
-		reply.parent != in.MessageId || in.ThreadRef != "t-"+reply.root ||
-		c.find(reply.parent) == nil || c.find(reply.root) == nil {
+		reply.parent != in.MessageId || in.ThreadRef != "t-"+reply.root {
+		return bridge.MessageEdited{}, bridge.InvalidError("The address does not identify this Thread reply.")
+	}
+	if reply.deleted || c.find(reply.parent) == nil || c.find(reply.root) == nil {
 		return bridge.MessageEdited{}, errNoMessage
 	}
 	reply.body, reply.buttons = replyBody(in.Body, in.Layout), in.Buttons

@@ -1552,40 +1552,47 @@ func TestProfileMinimal(t *testing.T) {
 		t.Fatalf("invalid reply identity %q, sibling %q, root %q, ref %q", id, sibling, root, ref)
 	}
 	patch := "/v1/thread-replies/" + url.PathEscape(id)
-	payloadFor := func(parent, thread string) string {
+	payloadFor := func(channel, parent, thread string) string {
 		return withLayout(string(mustMarshal(ThreadReplyEditInput{
-			ChannelId: "alerts", MessageId: parent, ThreadRef: thread, Body: ordered, Buttons: []Button{},
+			ChannelId: channel, MessageId: parent, ThreadRef: thread, Body: ordered, Buttons: []Button{},
 		})), `{"blocks":`+profileBlocks+`}`)
 	}
-	payload := payloadFor(root, ref)
-	want404 := func(target, body, class string) {
+	payload := payloadFor("alerts", root, ref)
+	wantRefusal := func(target, body string, status int, class string) {
 		t.Helper()
-		problem := decodeJSON(t, send(t, http.MethodPatch, target, "", body, http.StatusNotFound))
+		problem := decodeJSON(t, send(t, http.MethodPatch, target, "", body, status))
 		if problem["class"] != class {
 			t.Fatalf("wrong problem for %s: %v", target, problem)
 		}
 	}
-	want404("/v1/messages/"+url.PathEscape(id), editBody, "gone")
+	press := func(message string, status int) {
+		t.Helper()
+		send(t, http.MethodPost, "/demo/press", "", fmt.Sprintf(`{"message_id":%q,"user":"alice"}`, message), status)
+	}
+	wantRefusal("/v1/messages/"+url.PathEscape(id), editBody, http.StatusBadRequest, "invalid")
 	if editor {
-		want404("/v1/thread-replies/"+url.PathEscape(root), payload, "gone")
-		want404(patch, strings.Replace(payload, `"channel_id":"alerts"`, `"channel_id":"ops"`, 1), "gone")
-		want404(patch, payloadFor(sibling, ref), "gone")
-		want404(patch, payloadFor(root, "wrong"), "gone")
+		wantRefusal("/v1/thread-replies/"+url.PathEscape(root), payload, http.StatusBadRequest, "invalid")
+		wantRefusal("/v1/thread-replies/unknown", payload, http.StatusBadRequest, "invalid")
+		wantRefusal(patch, payloadFor("nobot", root, ref), http.StatusForbidden, "forbidden")
+		wantRefusal(patch, payloadFor("ops", root, ref), http.StatusBadRequest, "invalid")
+		wantRefusal(patch, payloadFor("alerts", sibling, ref), http.StatusBadRequest, "invalid")
+		wantRefusal(patch, payloadFor("alerts", root, "wrong"), http.StatusBadRequest, "invalid")
+		if all {
+			press(id, http.StatusNoContent)
+		}
 		for range 2 {
 			send(t, http.MethodPatch, patch, "", payload, http.StatusOK)
 		}
 	} else {
-		want404(patch, payload, "invalid")
+		wantRefusal(patch, payload, http.StatusNotFound, "invalid")
 	}
 	if all {
-		press := func(message string, status int) {
-			t.Helper()
-			send(t, http.MethodPost, "/demo/press", "", fmt.Sprintf(`{"message_id":%q,"user":"alice"}`, message), status)
-		}
 		press(id, http.StatusBadRequest)
 		press(sibling, http.StatusNoContent)
+		send(t, http.MethodDelete, "/v1/messages/"+url.PathEscape(sibling), "", "", http.StatusNoContent)
+		wantRefusal("/v1/thread-replies/"+url.PathEscape(sibling), payload, http.StatusNotFound, "gone")
 		send(t, http.MethodDelete, path, "", "", http.StatusNoContent)
-		want404(patch, payload, "gone")
+		wantRefusal(patch, payload, http.StatusNotFound, "gone")
 	}
 	log, err := dir.ReadFile(mode + "-example.log")
 	if err != nil {

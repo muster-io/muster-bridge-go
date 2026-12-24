@@ -173,7 +173,9 @@ Enable edits separately with `Capabilities.EditThreadReplies: new(true)` and imp
 A missing or false flag leaves the route disabled even if the method exists. Deletion has its own capability.
 For `PATCH /v1/thread-replies/{reply_id}`, check the original bot, channel, parent `MessageId` and `ThreadRef`
 against the exact reply ID your `ReplyInThread` returned. Edit quietly without Mentions. An empty button list
-clears the buttons. Repeated edits succeed. Return `bridge.GoneError` for a lost reply or Thread and include
+clears the buttons. Repeated edits succeed. Return `bridge.ForbiddenError` for an inaccessible channel
+and `bridge.InvalidError` for an address that does not match the reply.
+Return `bridge.GoneError` for a lost reply or Thread and include
 `bridge.ReasonEditWindowClosed` for an expired edit window. Never post a replacement. A bare HTTP 404
 does not establish that a message is gone.
 
@@ -297,7 +299,7 @@ The Makefile is the only entry point; `make help` lists the targets.
 | `make build` | builds the package, `bin/minimal`, `bin/chat` and `bin/gateway` |
 | `make ci` | `lint`, `generate-check`, `spec-check`, `licenses`, `test`, `test-corpus` and `build` |
 | `make image` | builds the example bridge's image for this machine (`IMAGE`, `muster-example-bridge:dev` by default) and prints its `-help`; needs Docker |
-| `make conformance` | runs `muster bridge check` from `ghcr.io/muster-io/muster:edge` (`MUSTER_IMAGE`) against `minimal` with all four flag pairs and interactive push, `chat` three times and `gateway` twice. Requires Linux and Docker |
+| `make conformance` | runs `test-corpus`, then `muster bridge check` from `ghcr.io/muster-io/muster:edge` (`MUSTER_IMAGE`) against `minimal` with all four flag pairs and interactive push, `chat` three times and `gateway` twice. Requires Linux and Docker |
 | `make clean` | removes `bin/`: the examples, the coverage profiles and the installed tools |
 
 The pinned tools (golangci-lint, go-licenses, govulncheck, oapi-codegen) are built into `bin/tools/` on first use.

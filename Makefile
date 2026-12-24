@@ -163,7 +163,7 @@ image: ## Build the example bridge's image as IMAGE for this machine's platform 
 	$(DOCKER) build -f examples/chat/Dockerfile -t $(IMAGE) .
 	$(DOCKER) run --rm $(IMAGE) -help
 
-conformance: ## Run muster bridge check from MUSTER_IMAGE against the three examples (Linux, Docker)
+conformance: test-corpus ## Run muster bridge check from MUSTER_IMAGE against the three examples (Linux, Docker)
 	@sh -c "$$CONFORMANCE_SH"
 
 clean: ## Remove bin/: the examples, the coverage profiles and the installed tools
