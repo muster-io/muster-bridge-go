@@ -491,6 +491,9 @@ type Capabilities struct {
 	// DirectMessages The bot can send direct messages, which Account links by code need.
 	DirectMessages *Capabilities_DirectMessages `json:"direct_messages,omitempty"`
 
+	// EditThreadReplies The bridge can edit a specific Thread reply. Independent of structured blocks and deletion.
+	EditThreadReplies *bool `json:"edit_thread_replies,omitempty"`
+
 	// EveryoneMentions The mentions of everyone in the chat that the bridge's messenger has, by their symbolic names. Muster sends only those listed here, each as a `mentions` entry of the kind `everyone`; missing or empty, none.
 	EveryoneMentions *[]CapabilitiesEveryoneMentions `json:"everyone_mentions,omitempty"`
 
@@ -508,6 +511,9 @@ type Capabilities struct {
 
 	// StatusColor The messenger can colour a message by `color`; otherwise the bridge shows `emoji`.
 	StatusColor *bool `json:"status_color,omitempty"`
+
+	// StructuredBlocks The bridge renders ordered blocks on Root messages, tests and Thread replies. Independent of editing.
+	StructuredBlocks *bool `json:"structured_blocks,omitempty"`
 
 	// ThreadMessages The bridge reports people's messages in Threads of the bot's messages — every one, or only those that mention the bot. Text commands need it.
 	ThreadMessages *CapabilitiesThreadMessages `json:"thread_messages,omitempty"`
@@ -556,6 +562,79 @@ type ChannelCheck struct {
 	Name string `json:"name"`
 }
 
+// ChannelLayout Either a complete Compact projection, optionally extended with blocks, or only the new projection.
+type ChannelLayout = Layout
+
+// CompactLayout The content of a Root message, test message or Page as structured data, for a bridge that renders it natively
+// instead of rendering `body`: the same content, its movable blocks in the order `order` gives, without the
+// buttons, which stay in `buttons`.
+// Muster sends this form only when it represents the whole content. A Route's own Root message template,
+// a custom line template or the fallback template can preclude this projection.
+// A test message has the mark of a test as its first notice, as `body` has it first.
+// Every value is plain text, never CommonMark — the bridge escapes it for its messenger — and alert data in it
+// cannot mention anyone. When Muster shortens a Root message or test message to `limits.max_body_length`,
+// `layout` loses the same parts as `body`. It drops the description first, then the Alerts, the summary and the
+// labels, while the title, the status, the fields,
+// the people and the links always stay; a bridge that has to cut more cuts in the same order.
+//
+// **Pages by direct message** use a fixed line order. Render the first two `notices` on a send or the first
+// three on an edit, then `title` on its own line, then the sole link in `links`, then the remaining `notices`.
+// Each notice is one line. The link label is `#N` for the Alert Group's `number` and its URL opens the group in Muster.
+//
+// The first notice is the Page heading with Severity. An edit inserts the change of status immediately after
+// the heading. For an acknowledgement this line says who acknowledged the Alert Group and when. Next comes the
+// Escalation chain step with any on-call details and the importance of the Page. The notices after the link
+// give the Route and any Teams on one line, then a prompt to act in the web UI only on a send without buttons.
+// `status.key` is `firing` on a send and the new status on an edit. `status.word` is its translation in the
+// recipient's language. Neither adds a line. `owner` and `alerts` are null, `assignees`, `fields` and `labels`
+// are empty arrays, and `summary` and `description` are empty strings. The empty blocks keep the default `order`.
+// Muster shortens the same names and title in the layout and body, keeping the whole link.
+type CompactLayout struct {
+	// Alerts The Alerts by the label that tells them apart; null for an Alert Group of one Alert, or when shortening removed them.
+	Alerts *LayoutAlerts `json:"alerts"`
+
+	// Assignees Empty for a Page. For other messages, the Assignees, the people the Escalation chains Paged last and reached, each with the owning Team of their chain in `team` where it has one, before an acknowledgement; empty until Muster Pages people through Escalation chains.
+	Assignees []LayoutPerson `json:"assignees"`
+
+	// Description The `description` annotation of the first Alert that has one; empty when there is none, or when shortening removed it.
+	Description string `json:"description"`
+
+	// Fields The fields of the Route's message layout, in its order, each as its name and its value; by default Severity, Route, Teams (left out when the Alert Group has none) and Started. A label shown as a field has the label's name and its value, "3 values" in the Route's language when its values differ among the firing Alerts, and is left out when no Alert has it.
+	Fields []LayoutField `json:"fields"`
+
+	// Labels The key labels the Route shows in its messages, each as key and value; the value of a label whose values differ among the firing Alerts says how many there are, "3 values" in the Route's language.
+	Labels []LayoutLabel `json:"labels"`
+
+	// Links A Page has one link to the Alert Group labelled `#N`. Other messages list "Open in Muster" first.
+	Links []LayoutLink `json:"links"`
+
+	// Notices For a Page, the lines around the title and link in the order described in `CompactLayout`. For other messages, the notices that apply, such as "Reopened ×2", then the footer — who snoozed or resolved the Alert Group, or why it resolved — each as a line. Who acknowledged it is `owner`, not a line, and "Escalation chains stopped" after an acknowledgement that stopped them is the last line; the Assignees are `assignees`, not a line.
+	Notices []string `json:"notices"`
+
+	// Number The Alert Group's number alone, without `#`, as a field of its own, because `#N` in text becomes a hashtag in some messengers.
+	Number int `json:"number"`
+
+	// Order The four movable blocks of the message in the order of the Route's message layout, each once: `fields`,
+	// `text` (the summary and the description), `labels` and `alerts`. A hidden block keeps its place in `order`
+	// and is empty in `layout`: an empty `fields` or `labels`, an empty `summary` and `description`, or a null
+	// `alerts`. A bridge that renders `layout` natively lays the blocks out in this order between the title with
+	// the status and the notices; a bridge that ignores `order` keeps its own order. The title with the status,
+	// the notices, the people, the buttons and the links are not in it: they never move. Muster sends `order`
+	// with every `layout`, Muster's default order `fields`, `text`, `labels`, `alerts` included; a `layout`
+	// without it, from an earlier version of Muster, is in that default order.
+	Order *[]LayoutBlock `json:"order,omitempty"`
+
+	// Owner Null for a Page, where the acknowledgement is in `notices`. For other messages, who acknowledged the Alert Group, without a Team, while it is acknowledged, or null otherwise.
+	Owner  *LayoutPerson `json:"owner"`
+	Status LayoutStatus  `json:"status"`
+
+	// Summary The Alert Group's summary; empty when there is none, or when shortening removed it.
+	Summary string `json:"summary"`
+
+	// Title The Alert Group's title without the number.
+	Title string `json:"title"`
+}
+
 // DirectMessageInput defines model for DirectMessageInput.
 type DirectMessageInput struct {
 	// Body CommonMark.
@@ -565,8 +644,8 @@ type DirectMessageInput struct {
 	Buttons *[]Button `json:"buttons,omitempty"`
 
 	// Layout Present only for Pages. The title, number, status, notices and link carry the short Page.
-	Layout         *Layout `json:"layout,omitempty"`
-	UserExternalId string  `json:"user_external_id"`
+	Layout         *PageLayout `json:"layout,omitempty"`
+	UserExternalId string      `json:"user_external_id"`
 }
 
 // DirectMessageProblem A problem with the optional reasons for refusing a Page. Omit the reason for an Account link code.
@@ -607,31 +686,8 @@ type EditDirectMessageInput struct {
 	Body   string `json:"body"`
 	ChatId string `json:"chat_id"`
 
-	// Layout The content of a Root message, test message or Page as structured data, for a bridge that renders it natively
-	// instead of rendering `body`: the same content, its movable blocks in the order `order` gives, without the
-	// buttons, which stay in `buttons`.
-	// Muster sends it only when this is the whole content: a Root message that a Route's own Root message template
-	// or line template, or Muster's fallback template, renders has no `layout`, and the bridge renders its `body`.
-	// A test message has the mark of a test as its first notice, as `body` has it first.
-	// Every value is plain text, never CommonMark — the bridge escapes it for its messenger — and alert data in it
-	// cannot mention anyone. When Muster shortens a Root message or test message to `limits.max_body_length`,
-	// `layout` loses the same parts as `body`. It drops the description first, then the Alerts, the summary and the
-	// labels, while the title, the status, the fields,
-	// the people and the links always stay; a bridge that has to cut more cuts in the same order.
-	//
-	// **Pages by direct message** use a fixed line order. Render the first two `notices` on a send or the first
-	// three on an edit, then `title` on its own line, then the sole link in `links`, then the remaining `notices`.
-	// Each notice is one line. The link label is `#N` for the Alert Group's `number` and its URL opens the group in Muster.
-	//
-	// The first notice is the Page heading with Severity. An edit inserts the change of status immediately after
-	// the heading. For an acknowledgement this line says who acknowledged the Alert Group and when. Next comes the
-	// Escalation chain step with any on-call details and the importance of the Page. The notices after the link
-	// give the Route and any Teams on one line, then a prompt to act in the web UI only on a send without buttons.
-	// `status.key` is `firing` on a send and the new status on an edit. `status.word` is its translation in the
-	// recipient's language. Neither adds a line. `owner` and `alerts` are null, `assignees`, `fields` and `labels`
-	// are empty arrays, and `summary` and `description` are empty strings. The empty blocks keep the default `order`.
-	// Muster shortens the same names and title in the layout and body, keeping the whole link.
-	Layout Layout `json:"layout"`
+	// Layout A direct Page uses only the Compact fields and the fixed Page order.
+	Layout PageLayout `json:"layout"`
 }
 
 // ErrorClass defines model for ErrorClass.
@@ -709,36 +765,18 @@ type InfoUserLookup string
 // InfoRole `messenger`: a bridge to a messenger, whose channels are Destinations; `gateway`: a Notification gateway, which Muster calls with `sendNotification`.
 type InfoRole string
 
-// Layout The content of a Root message, test message or Page as structured data, for a bridge that renders it natively
-// instead of rendering `body`: the same content, its movable blocks in the order `order` gives, without the
-// buttons, which stay in `buttons`.
-// Muster sends it only when this is the whole content: a Root message that a Route's own Root message template
-// or line template, or Muster's fallback template, renders has no `layout`, and the bridge renders its `body`.
-// A test message has the mark of a test as its first notice, as `body` has it first.
-// Every value is plain text, never CommonMark — the bridge escapes it for its messenger — and alert data in it
-// cannot mention anyone. When Muster shortens a Root message or test message to `limits.max_body_length`,
-// `layout` loses the same parts as `body`. It drops the description first, then the Alerts, the summary and the
-// labels, while the title, the status, the fields,
-// the people and the links always stay; a bridge that has to cut more cuts in the same order.
-//
-// **Pages by direct message** use a fixed line order. Render the first two `notices` on a send or the first
-// three on an edit, then `title` on its own line, then the sole link in `links`, then the remaining `notices`.
-// Each notice is one line. The link label is `#N` for the Alert Group's `number` and its URL opens the group in Muster.
-//
-// The first notice is the Page heading with Severity. An edit inserts the change of status immediately after
-// the heading. For an acknowledgement this line says who acknowledged the Alert Group and when. Next comes the
-// Escalation chain step with any on-call details and the importance of the Page. The notices after the link
-// give the Route and any Teams on one line, then a prompt to act in the web UI only on a send without buttons.
-// `status.key` is `firing` on a send and the new status on an edit. `status.word` is its translation in the
-// recipient's language. Neither adds a line. `owner` and `alerts` are null, `assignees`, `fields` and `labels`
-// are empty arrays, and `summary` and `description` are empty strings. The empty blocks keep the default `order`.
-// Muster shortens the same names and title in the layout and body, keeping the whole link.
+// Layout A complete Compact projection. When blocks are included, both visibility flags accompany them.
+// Render either the ordered blocks or the old fields. Do not concatenate them.
 type Layout struct {
 	// Alerts The Alerts by the label that tells them apart; null for an Alert Group of one Alert, or when shortening removed them.
 	Alerts *LayoutAlerts `json:"alerts"`
 
 	// Assignees Empty for a Page. For other messages, the Assignees, the people the Escalation chains Paged last and reached, each with the owning Team of their chain in `team` where it has one, before an acknowledgement; empty until Muster Pages people through Escalation chains.
 	Assignees []LayoutPerson `json:"assignees"`
+
+	// Blocks Visible body content in display order. The Root heading and envelope buttons are separate.
+	// Each occurrence must have a distinct ID. The entire array must be usable before rendering any of it.
+	Blocks *StructuredBlocks `json:"blocks,omitempty"`
 
 	// Description The `description` annotation of the first Alert that has one; empty when there is none, or when shortening removed it.
 	Description string `json:"description"`
@@ -752,7 +790,7 @@ type Layout struct {
 	// Links A Page has one link to the Alert Group labelled `#N`. Other messages list "Open in Muster" first.
 	Links []LayoutLink `json:"links"`
 
-	// Notices For a Page, the lines around the title and link in the order described in `Layout`. For other messages, the notices that apply, such as "Reopened ×2", then the footer — who snoozed or resolved the Alert Group, or why it resolved — each as a line. Who acknowledged it is `owner`, not a line, and "Escalation chains stopped" after an acknowledgement that stopped them is the last line; the Assignees are `assignees`, not a line.
+	// Notices For a Page, the lines around the title and link in the order described in `CompactLayout`. For other messages, the notices that apply, such as "Reopened ×2", then the footer — who snoozed or resolved the Alert Group, or why it resolved — each as a line. Who acknowledged it is `owner`, not a line, and "Escalation chains stopped" after an acknowledgement that stopped them is the last line; the Assignees are `assignees`, not a line.
 	Notices []string `json:"notices"`
 
 	// Number The Alert Group's number alone, without `#`, as a field of its own, because `#N` in text becomes a hashtag in some messengers.
@@ -769,8 +807,14 @@ type Layout struct {
 	Order *[]LayoutBlock `json:"order,omitempty"`
 
 	// Owner Null for a Page, where the acknowledgement is in `notices`. For other messages, who acknowledged the Alert Group, without a Team, while it is acknowledged, or null otherwise.
-	Owner  *LayoutPerson `json:"owner"`
-	Status LayoutStatus  `json:"status"`
+	Owner *LayoutPerson `json:"owner"`
+
+	// ShowNumber Whether the composed heading includes the Alert Group number.
+	ShowNumber *bool `json:"show_number,omitempty"`
+
+	// ShowStatusWord Whether the status word is visible. A hidden word stays available as data in Compact.
+	ShowStatusWord *bool        `json:"show_status_word,omitempty"`
+	Status         LayoutStatus `json:"status"`
 
 	// Summary The Alert Group's summary; empty when there is none, or when shortening removed it.
 	Summary string `json:"summary"`
@@ -842,7 +886,7 @@ type LayoutPerson_Team struct {
 type LayoutStatus struct {
 	Key LayoutStatusKey `json:"key"`
 
-	// Word The status as a word, such as "Firing", in the recipient's language for a Page and the Route's language for other messages.
+	// Word The nonempty status word, such as "Firing", in the recipient's language for a Page and the Route's language for other messages.
 	Word string `json:"word"`
 }
 
@@ -888,7 +932,10 @@ type Mention struct {
 // MentionKind What the Mention names; missing, it is `user`. Muster sends the Mention of a person without it.
 type MentionKind string
 
-// MessageContent The envelope of a message. A Root message and a test message also carry `layout`, the same content as `body` as plain-text data; a bridge renders either `body` or `layout`, and a bridge that ignores `layout` is unaffected. A message without `layout` is rendered from `body`, always — a Storm summary, a Root message whose Route renders it with a Root message template or a line template of its own, or with Muster's fallback template, whose content only `body` holds, or a message of an earlier version of Muster.
+// MessageContent Root messages and tests always have a full CommonMark body. A faithful Compact layout may accompany it.
+// When that layout would reveal a hidden value or misrepresent the message, send only the new structured
+// form to a bridge offering `structured_blocks` and omit the layout for an older bridge. Storm summaries
+// and earlier senders can omit the layout.
 type MessageContent struct {
 	// Body CommonMark, as the description of this protocol says; at most `limits.max_body_length` code points.
 	Body string `json:"body"`
@@ -902,37 +949,15 @@ type MessageContent struct {
 	// Emoji The status as an emoji (🔴 🟠 ⚪ 🟢 ⛈), for messengers without colours.
 	Emoji string `json:"emoji"`
 
-	// Layout The content of a Root message, test message or Page as structured data, for a bridge that renders it natively
-	// instead of rendering `body`: the same content, its movable blocks in the order `order` gives, without the
-	// buttons, which stay in `buttons`.
-	// Muster sends it only when this is the whole content: a Root message that a Route's own Root message template
-	// or line template, or Muster's fallback template, renders has no `layout`, and the bridge renders its `body`.
-	// A test message has the mark of a test as its first notice, as `body` has it first.
-	// Every value is plain text, never CommonMark — the bridge escapes it for its messenger — and alert data in it
-	// cannot mention anyone. When Muster shortens a Root message or test message to `limits.max_body_length`,
-	// `layout` loses the same parts as `body`. It drops the description first, then the Alerts, the summary and the
-	// labels, while the title, the status, the fields,
-	// the people and the links always stay; a bridge that has to cut more cuts in the same order.
-	//
-	// **Pages by direct message** use a fixed line order. Render the first two `notices` on a send or the first
-	// three on an edit, then `title` on its own line, then the sole link in `links`, then the remaining `notices`.
-	// Each notice is one line. The link label is `#N` for the Alert Group's `number` and its URL opens the group in Muster.
-	//
-	// The first notice is the Page heading with Severity. An edit inserts the change of status immediately after
-	// the heading. For an acknowledgement this line says who acknowledged the Alert Group and when. Next comes the
-	// Escalation chain step with any on-call details and the importance of the Page. The notices after the link
-	// give the Route and any Teams on one line, then a prompt to act in the web UI only on a send without buttons.
-	// `status.key` is `firing` on a send and the new status on an edit. `status.word` is its translation in the
-	// recipient's language. Neither adds a line. `owner` and `alerts` are null, `assignees`, `fields` and `labels`
-	// are empty arrays, and `summary` and `description` are empty strings. The empty blocks keep the default `order`.
-	// Muster shortens the same names and title in the layout and body, keeping the whole link.
-	Layout *Layout `json:"layout,omitempty"`
-	Link   Link    `json:"link"`
+	// Layout Either a complete Compact projection, optionally extended with blocks, or only the new projection.
+	Layout *ChannelLayout `json:"layout,omitempty"`
+	Link   Link           `json:"link"`
 
 	// Status The status of the Alert Group the message shows; `storm` for a Storm summary.
 	Status Status `json:"status"`
 
-	// Title `#N` and the Alert Group's title, plain text; shown as the heading and linked to `link`.
+	// Title The complete visible heading in plain text, linked to `link`. The number appears only where the heading
+	// includes it. Never append it or a status word to a custom title. The status emoji is supplied separately.
 	Title string `json:"title"`
 }
 
@@ -970,33 +995,10 @@ type MessageInput struct {
 	// Kind A Root message of an Alert Group, a Storm summary, or a test message sent from the Destination page.
 	Kind MessageKind `json:"kind"`
 
-	// Layout The content of a Root message, test message or Page as structured data, for a bridge that renders it natively
-	// instead of rendering `body`: the same content, its movable blocks in the order `order` gives, without the
-	// buttons, which stay in `buttons`.
-	// Muster sends it only when this is the whole content: a Root message that a Route's own Root message template
-	// or line template, or Muster's fallback template, renders has no `layout`, and the bridge renders its `body`.
-	// A test message has the mark of a test as its first notice, as `body` has it first.
-	// Every value is plain text, never CommonMark — the bridge escapes it for its messenger — and alert data in it
-	// cannot mention anyone. When Muster shortens a Root message or test message to `limits.max_body_length`,
-	// `layout` loses the same parts as `body`. It drops the description first, then the Alerts, the summary and the
-	// labels, while the title, the status, the fields,
-	// the people and the links always stay; a bridge that has to cut more cuts in the same order.
-	//
-	// **Pages by direct message** use a fixed line order. Render the first two `notices` on a send or the first
-	// three on an edit, then `title` on its own line, then the sole link in `links`, then the remaining `notices`.
-	// Each notice is one line. The link label is `#N` for the Alert Group's `number` and its URL opens the group in Muster.
-	//
-	// The first notice is the Page heading with Severity. An edit inserts the change of status immediately after
-	// the heading. For an acknowledgement this line says who acknowledged the Alert Group and when. Next comes the
-	// Escalation chain step with any on-call details and the importance of the Page. The notices after the link
-	// give the Route and any Teams on one line, then a prompt to act in the web UI only on a send without buttons.
-	// `status.key` is `firing` on a send and the new status on an edit. `status.word` is its translation in the
-	// recipient's language. Neither adds a line. `owner` and `alerts` are null, `assignees`, `fields` and `labels`
-	// are empty arrays, and `summary` and `description` are empty strings. The empty blocks keep the default `order`.
-	// Muster shortens the same names and title in the layout and body, keeping the whole link.
-	Layout   *Layout   `json:"layout,omitempty"`
-	Link     Link      `json:"link"`
-	Mentions []Mention `json:"mentions"`
+	// Layout Either a complete Compact projection, optionally extended with blocks, or only the new projection.
+	Layout   *ChannelLayout `json:"layout,omitempty"`
+	Link     Link           `json:"link"`
+	Mentions []Mention      `json:"mentions"`
 
 	// Notify Loud (`true`) or Quiet (`false`).
 	Notify bool `json:"notify"`
@@ -1004,7 +1006,8 @@ type MessageInput struct {
 	// Status The status of the Alert Group the message shows; `storm` for a Storm summary.
 	Status Status `json:"status"`
 
-	// Title `#N` and the Alert Group's title, plain text; shown as the heading and linked to `link`.
+	// Title The complete visible heading in plain text, linked to `link`. The number appears only where the heading
+	// includes it. Never append it or a status word to a custom title. The status emoji is supplied separately.
 	Title string `json:"title"`
 }
 
@@ -1079,6 +1082,9 @@ type NotificationSent struct {
 	Replayed       bool   `json:"replayed"`
 }
 
+// PageLayout A direct Page uses only the Compact fields and the fixed Page order.
+type PageLayout = Layout
+
 // Person defines model for Person.
 type Person struct {
 	DisplayName string `json:"display_name"`
@@ -1142,6 +1148,102 @@ type ProblemScope string
 // Status The status of the Alert Group the message shows; `storm` for a Storm summary.
 type Status string
 
+// StructuredBlock A single visible occurrence. The kind is open. A reader can render its typed fields when it recognizes
+// the kind and format, otherwise it uses the complete CommonMark fallback for this occurrence.
+// The only markup field is fallback. A missing or blank fallback invalidates the entire layout.
+// Omit hidden values, settings, template sources and internal IDs. Use a distinct occurrence even if two
+// Labels blocks have the same kind and format.
+type StructuredBlock struct {
+	Bold      *bool   `json:"bold,omitempty"`
+	BoldNames *bool   `json:"bold_names,omitempty"`
+	Caption   *string `json:"caption,omitempty"`
+
+	// Fallback CommonMark for this block only, with the same links and visible data as its typed fields.
+	Fallback    string         `json:"fallback"`
+	Fields      *[]LayoutField `json:"fields,omitempty"`
+	FiringCount *int           `json:"firing_count,omitempty"`
+
+	// Format An open display hint such as plain, inline, or a selected Alert format.
+	Format string `json:"format"`
+
+	// Id Stable occurrence ID within this message.
+	Id    string            `json:"id"`
+	Items *[]StructuredItem `json:"items,omitempty"`
+
+	// Kind An open name such as labels, annotations, information, alerts, text or service.
+	Kind  string        `json:"kind"`
+	Links *[]LayoutLink `json:"links,omitempty"`
+
+	// Origin The selected source of visible values, for example group, common or aggregate.
+	Origin        *string `json:"origin,omitempty"`
+	ResolvedCount *int    `json:"resolved_count,omitempty"`
+
+	// ResolvedStyle How to mark resolved rows, including a strike on every visible line where selected.
+	ResolvedStyle *string          `json:"resolved_style,omitempty"`
+	Rows          *[]StructuredRow `json:"rows,omitempty"`
+
+	// Text Plain visible text, preserving line breaks.
+	Text *string `json:"text,omitempty"`
+}
+
+// StructuredBlocks Visible body content in display order. The Root heading and envelope buttons are separate.
+// Each occurrence must have a distinct ID. The entire array must be usable before rendering any of it.
+type StructuredBlocks = []StructuredBlock
+
+// StructuredItem A visible label or annotation. A count replaces the values when the display shows only a count.
+type StructuredItem struct {
+	Count *int `json:"count,omitempty"`
+
+	// Name The displayed name or alias.
+	Name string `json:"name"`
+
+	// Remaining Number of additional values reported by a visible remainder.
+	Remaining *int               `json:"remaining,omitempty"`
+	Values    *[]StructuredValue `json:"values,omitempty"`
+}
+
+// StructuredRootLayout The ordered form when a Compact projection would be misleading or disclose hidden data. Render the
+// mandatory heading from the envelope, without adding a number or status word. The display flags describe
+// the composition of that heading. They never request insertion of extra text.
+type StructuredRootLayout struct {
+	// Blocks Visible body content in display order. The Root heading and envelope buttons are separate.
+	// Each occurrence must have a distinct ID. The entire array must be usable before rendering any of it.
+	Blocks         StructuredBlocks `json:"blocks"`
+	ShowNumber     bool             `json:"show_number"`
+	ShowStatusWord bool             `json:"show_status_word"`
+}
+
+// StructuredRow Visible differences for one Alert. A custom line replaces the labels and annotations it supersedes.
+// A resolved row carries its own pinned resolved emoji even while the Alert Group is firing.
+type StructuredRow struct {
+	Annotations *[]StructuredItem `json:"annotations,omitempty"`
+	Labels      *[]StructuredItem `json:"labels,omitempty"`
+	Line        *string           `json:"line,omitempty"`
+
+	// Links Links belonging to the whole row.
+	Links    *[]LayoutLink `json:"links,omitempty"`
+	Resolved bool          `json:"resolved"`
+
+	// ResolvedEmoji Required for a resolved Alert. Use this instead of the Root status emoji.
+	ResolvedEmoji *string `json:"resolved_emoji,omitempty"`
+}
+
+// StructuredValue defines model for StructuredValue.
+type StructuredValue struct {
+	// Links Links belonging to this exact value.
+	Links *[]LayoutLink `json:"links,omitempty"`
+
+	// Value A visible plain value, including an explicitly empty string.
+	Value string `json:"value"`
+}
+
+// ThreadLayout Ordered content of a Thread reply. It has no Root heading or status.
+type ThreadLayout struct {
+	// Blocks Visible body content in display order. The Root heading and envelope buttons are separate.
+	// Each occurrence must have a distinct ID. The entire array must be usable before rendering any of it.
+	Blocks StructuredBlocks `json:"blocks"`
+}
+
 // ThreadMessageEvent defines model for ThreadMessageEvent.
 type ThreadMessageEvent struct {
 	// Id Stable across retries and polls; Muster handles each id once. Printable ASCII without spaces, so that it can travel as the `webhook-id` header.
@@ -1160,12 +1262,34 @@ type ThreadMessageEvent struct {
 	User      Person      `json:"user"`
 }
 
+// ThreadReplyEditInput defines model for ThreadReplyEditInput.
+type ThreadReplyEditInput struct {
+	// Body Complete CommonMark content within `limits.max_body_length`. No Mention markers.
+	Body    string   `json:"body"`
+	Buttons []Button `json:"buttons"`
+
+	// ChannelId The original channel of the parent message.
+	ChannelId string `json:"channel_id"`
+
+	// Layout Ordered content of a Thread reply. It has no Root heading or status.
+	Layout *ThreadLayout `json:"layout,omitempty"`
+
+	// MessageId The original parent message ID from the path of `replyInThread`.
+	MessageId string `json:"message_id"`
+
+	// ThreadRef The opaque Thread reference returned when this reply was posted.
+	ThreadRef string `json:"thread_ref"`
+}
+
 // ThreadReplyInput defines model for ThreadReplyInput.
 type ThreadReplyInput struct {
 	// Body CommonMark, at most `limits.max_body_length` code points.
-	Body     string    `json:"body"`
-	Buttons  []Button  `json:"buttons"`
-	Mentions []Mention `json:"mentions"`
+	Body    string   `json:"body"`
+	Buttons []Button `json:"buttons"`
+
+	// Layout Ordered content of a Thread reply. It has no Root heading or status.
+	Layout   *ThreadLayout `json:"layout,omitempty"`
+	Mentions []Mention     `json:"mentions"`
 
 	// Notify Loud (`true`) or Quiet (`false`).
 	Notify bool `json:"notify"`
@@ -1176,7 +1300,7 @@ type ThreadReplyInput struct {
 
 // ThreadReplyPosted defines model for ThreadReplyPosted.
 type ThreadReplyPosted struct {
-	// MessageId The reply; presses on its buttons name it.
+	// MessageId The reply. Button presses name it and `editThreadReply` uses it as `reply_id`.
 	MessageId string `json:"message_id"`
 	Replayed  bool   `json:"replayed"`
 	ThreadRef string `json:"thread_ref"`
@@ -1191,6 +1315,9 @@ type IdempotencyKey = string
 
 // MessageId defines model for MessageId.
 type MessageId = string
+
+// ReplyId defines model for ReplyId.
+type ReplyId = string
 
 // DirectForbidden A problem with the optional reasons for refusing a Page. Omit the reason for an Account link code.
 type DirectForbidden = DirectMessageProblem
@@ -1290,6 +1417,9 @@ type ReplyInThreadJSONRequestBody = ThreadReplyInput
 
 // SendNotificationJSONRequestBody defines body for SendNotification for application/json ContentType.
 type SendNotificationJSONRequestBody = NotificationInput
+
+// EditThreadReplyJSONRequestBody defines body for EditThreadReply for application/json ContentType.
+type EditThreadReplyJSONRequestBody = ThreadReplyEditInput
 
 // BridgeEventJSONRequestBody defines body for BridgeEvent for application/json ContentType.
 type BridgeEventJSONRequestBody = Event

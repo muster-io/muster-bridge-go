@@ -38,6 +38,7 @@ const (
 	opEditMessage       = "editMessage"
 	opDeleteMessage     = "deleteMessage"
 	opReplyInThread     = "replyInThread"
+	opEditThreadReply   = "editThreadReply"
 	opCheckChannel      = "checkChannel"
 	opFindUsers         = "findUsers"
 	opSendDirectMessage = "sendDirectMessage"
@@ -48,10 +49,7 @@ const (
 )
 
 const (
-	// maxRequestBytes is the library's cap on a request body. A message carries its content twice, as body and as
-	// layout, and Go's json.Marshal writes 6 bytes for one of <, >, &, U+2028, U+2029 and a control character (\u003c).
-	// At the largest max_body_length, 100000 characters, that is 600 000 bytes a copy and about 1.2 MB a request,
-	// already over 1 MiB; 4 MiB leaves a wide margin for the rest of the envelope.
+	// The limit applies to the original JSON bytes, including layout, escaping and whitespace.
 	maxRequestBytes = 4 << 20
 	keyClaimTTL     = 2 * time.Minute
 	keyRetention    = 24 * time.Hour
@@ -85,6 +83,9 @@ var operations = []*operation{
 	{id: opReplyInThread, method: http.MethodPost, path: "/v1/messages/{message_id}/thread-replies",
 		status: http.StatusCreated, asReplay: replayOf(func(a *ThreadReplyPosted) { a.Replayed = true }),
 		served: messengerOnly(nil), run: (*call).replyInThread},
+	{id: opEditThreadReply, method: http.MethodPatch, path: "/v1/thread-replies/{reply_id}", status: http.StatusOK,
+		served: messengerOnly(func(b *Bridge) bool { return offersReplyEdits(b.info.Capabilities) }),
+		run:    (*call).editThreadReply},
 	{id: opCheckChannel, method: http.MethodPost, path: "/v1/channels/{channel_id}/check", status: http.StatusOK,
 		served: messengerOnly(nil), run: (*call).checkChannel},
 	{id: opFindUsers, method: http.MethodGet, path: "/v1/users", status: http.StatusOK,
@@ -327,6 +328,7 @@ type call struct {
 	bot     string
 	note    *requestNote
 	body    []byte
+	layout  json.RawMessage
 	key     string
 	claimID string
 	claimed bool
@@ -443,47 +445,28 @@ func (c *call) read() bool {
 			return false
 		}
 	}
-	c.body = body
-	if err := c.b.validateRequest(c.ctx, c.op, c.r, body); err != nil {
-		rest, ok := c.withoutLayout(body, true)
-		if !ok || c.b.validateRequest(c.ctx, c.op, c.r, rest) != nil {
-			c.b.writeError(c.w, InvalidError(requestProblem(err)))
+	// Only channel messages can use their body without the layout. A Page needs its layout
+	// to distinguish it from an Account link code. Keep the original bytes of the optional
+	// layout separate until the rest of the request, including the body limits, has passed.
+	switch c.op.id {
+	case opPostMessage, opEditMessage, opReplyInThread, opEditThreadReply:
+		if !utf8.Valid(body) {
+			c.b.writeError(c.w, InvalidError("The request body is not valid UTF-8."))
 			return false
 		}
-		c.log(slog.LevelWarn, "bridge: layout dropped, the message is sent without it",
-			slog.String("reason", c.b.redact(requestProblem(err))))
-		c.body = rest
-		return true
-	}
-	if rest, ok := c.withoutLayout(body, false); ok {
-		c.body = rest
-	}
-	return true
-}
-
-// withoutLayout strips a bad layout from a channel message only. A Page needs its layout to distinguish it
-// from an Account link code. Without exact only the spellings other than "layout" go, because
-// json.Unmarshal matches keys without regard to case and would decode a stray "Layout" that nothing has checked.
-func (c *call) withoutLayout(body []byte, exact bool) ([]byte, bool) {
-	if c.op.id != opPostMessage && c.op.id != opEditMessage {
-		return nil, false
-	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(body, &fields); err != nil {
-		return nil, false
-	}
-	found := false
-	for k := range fields {
-		if strings.EqualFold(k, "layout") && (exact || k != "layout") {
-			delete(fields, k)
-			found = true
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(body, &fields) == nil && fields["layout"] != nil {
+			c.layout = fields["layout"]
+			delete(fields, "layout")
+			body = mustMarshal(fields)
 		}
 	}
-	if !found {
-		return nil, false
+	if err := c.b.validateRequest(c.ctx, c.op, c.r, body); err != nil {
+		c.b.writeError(c.w, InvalidError(requestProblem(err)))
+		return false
 	}
-	rest, err := json.Marshal(fields)
-	return rest, err == nil
+	c.body = body
+	return true
 }
 
 func (b *Bridge) validateRequest(ctx context.Context, op *operation, r *http.Request, body []byte) error {
@@ -512,15 +495,8 @@ func (b *Bridge) validateRequest(ctx context.Context, op *operation, r *http.Req
 func keepExactFields(value any, schema *openapi3.Schema) {
 	switch v := value.(type) {
 	case map[string]any:
-		properties := schema.Properties
-		for _, variant := range schema.OneOf { // layout.owner and layout.alerts are an object or null
-			if variant.Value.Properties != nil {
-				properties = variant.Value.Properties
-				break
-			}
-		}
 		for name, field := range v {
-			if ref := properties[name]; ref != nil {
+			if ref := exactProperty(schema, name); ref != nil {
 				keepExactFields(field, ref.Value)
 			} else {
 				delete(v, name)
@@ -533,12 +509,27 @@ func keepExactFields(value any, schema *openapi3.Schema) {
 	}
 }
 
+// The envelope and the Compact and structured layouts use both composition and alternatives.
+func exactProperty(schema *openapi3.Schema, name string) *openapi3.SchemaRef {
+	if ref := schema.Properties[name]; ref != nil {
+		return ref
+	}
+	for _, variants := range []openapi3.SchemaRefs{schema.AllOf, schema.OneOf} {
+		for _, variant := range variants {
+			if ref := exactProperty(variant.Value, name); ref != nil {
+				return ref
+			}
+		}
+	}
+	return nil
+}
+
 // decode decodes the validated body into v.
 func (c *call) decode(v any) error {
 	const mismatch = "The request body does not match api/bridge.yaml."
 	body := c.body
 	switch c.op.id {
-	case opSendDirectMessage, opEditDirectMessage, opAnswerEvent:
+	case opSendDirectMessage, opEditDirectMessage, opAnswerEvent, opPostMessage, opEditMessage, opReplyInThread, opEditThreadReply:
 		decoder := json.NewDecoder(bytes.NewReader(body))
 		decoder.UseNumber()
 		var fields map[string]any
@@ -692,6 +683,7 @@ func (c *call) postMessage() (any, error) {
 	if err := c.checkContent(in.Body, in.Buttons); err != nil {
 		return nil, err
 	}
+	in.Layout = c.rootLayout()
 	out, err := c.b.messenger.PostMessage(c.ctx, c.bot, in)
 	out.Replayed = false
 	return out, err
@@ -705,6 +697,7 @@ func (c *call) editMessage() (any, error) {
 	if err := c.checkContent(in.Body, in.Buttons); err != nil {
 		return nil, err
 	}
+	in.Layout = c.rootLayout()
 	return c.b.messenger.EditMessage(c.ctx, c.bot, c.r.PathValue("message_id"), in)
 }
 
@@ -724,9 +717,25 @@ func (c *call) replyInThread() (any, error) {
 	if err := c.checkContent(in.Body, in.Buttons); err != nil {
 		return nil, err
 	}
+	in.Layout = c.threadLayout()
 	out, err := c.b.messenger.ReplyInThread(c.ctx, c.bot, c.r.PathValue("message_id"), in)
 	out.Replayed = false
 	return out, err
+}
+
+func (c *call) editThreadReply() (any, error) {
+	var in ThreadReplyEditInput
+	if err := c.decode(&in); err != nil {
+		return nil, err
+	}
+	if err := c.checkContent(in.Body, in.Buttons); err != nil {
+		return nil, err
+	}
+	if mentionMarker.MatchString(in.Body) {
+		return nil, refuse(InvalidError("A Thread reply edit cannot contain Mention markers."))
+	}
+	in.Layout = c.threadLayout()
+	return c.b.replyEditor.EditThreadReply(c.ctx, c.bot, c.r.PathValue("reply_id"), in)
 }
 
 func (c *call) checkChannel() (any, error) {

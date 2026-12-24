@@ -67,6 +67,16 @@ type DirectMessageEditor interface {
 	EditDirectMessage(ctx context.Context, bot, messageID string, in EditDirectMessageInput) error
 }
 
+// ThreadReplyEditor edits a specific Thread reply when Capabilities.EditThreadReplies is true.
+// It is independent of structured blocks and deletion.
+type ThreadReplyEditor interface {
+	// EditThreadReply quietly replaces the reply with the given ID. Verify its bot, channel, parent
+	// (in.MessageId) and in.ThreadRef. An empty button list clears the buttons. Repeating an edit succeeds.
+	// Never send a new reply. Return [GoneError] for a missing reply or Thread and include
+	// [ReasonEditWindowClosed] if the edit window has closed.
+	EditThreadReply(ctx context.Context, bot, replyID string, in ThreadReplyEditInput) (MessageEdited, error)
+}
+
 // Deleter is the Messenger's deletion of the bot's messages, which Capabilities.Delete needs.
 type Deleter interface {
 	// DeleteMessage deletes a message of the bot. A message that no longer exists is a success, also when this
@@ -136,20 +146,21 @@ type PushTarget struct {
 
 // Bridge serves the Bridge protocol for the bots of its Config and calls the Messenger.
 type Bridge struct {
-	roles     []Role
-	messenger Messenger
-	gateway   Gateway
-	finder    UserFinder
-	dm        DirectMessenger
-	dmEditor  DirectMessageEditor
-	deleter   Deleter
-	store     Store
-	log       *slog.Logger
-	clock     clock
-	random    io.Reader
-	proto     *protocol
-	info      Info
-	infoBody  []byte
+	roles       []Role
+	messenger   Messenger
+	gateway     Gateway
+	finder      UserFinder
+	dm          DirectMessenger
+	dmEditor    DirectMessageEditor
+	replyEditor ThreadReplyEditor
+	deleter     Deleter
+	store       Store
+	log         *slog.Logger
+	clock       clock
+	random      io.Reader
+	proto       *protocol
+	info        Info
+	infoBody    []byte
 	// pollOffered and pushOffered are the event delivery modes of info.
 	pollOffered bool
 	pushOffered bool
@@ -256,6 +267,7 @@ func New(cfg Config, m Messenger) (*Bridge, error) {
 	b.finder, _ = m.(UserFinder)
 	b.dm, _ = m.(DirectMessenger)
 	b.dmEditor, _ = m.(DirectMessageEditor)
+	b.replyEditor, _ = m.(ThreadReplyEditor)
 	b.deleter, _ = m.(Deleter)
 	if b.store == nil {
 		b.store = NewMemoryStore()
@@ -363,6 +375,10 @@ func offersPages(c Capabilities) bool {
 	return d != nil && d.Pages != nil && *d.Pages
 }
 
+func offersReplyEdits(c Capabilities) bool {
+	return c.EditThreadReplies != nil && *c.EditThreadReplies
+}
+
 func checkFeatures(cfg Config, m Messenger) []error {
 	var errs []error
 	if lookup := cfg.UserLookup; lookup != "" && lookup != InfoUserLookupNone {
@@ -378,6 +394,12 @@ func checkFeatures(cfg Config, m Messenger) []error {
 		if _, ok := m.(DirectMessageEditor); offersPages(cfg.Capabilities) && !ok {
 			errs = append(errs, errors.New("bridge: capabilities.direct_messages.pages needs a Messenger that "+
 				"implements DirectMessageEditor"))
+		}
+	}
+	if offersReplyEdits(cfg.Capabilities) {
+		if _, ok := m.(ThreadReplyEditor); !ok {
+			errs = append(errs, errors.New("bridge: capabilities.edit_thread_replies needs a Messenger that implements "+
+				"ThreadReplyEditor"))
 		}
 	}
 	if cfg.Capabilities.Delete != nil {

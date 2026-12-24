@@ -36,7 +36,8 @@ go run ./examples/minimal -token-file /tmp/bt
 It listens on `127.0.0.1:18095` (`-listen`), knows the channels `alerts` and `ops` (`-channels`) and the people
 `alice` and `bob` (`-users`), and offers every feature of the protocol, or only those that `BRIDGE_FEATURES` lists:
 `buttons`, `thread_messages`, `direct_messages` (including Pages and `user_lookup` by login), `private_answers`,
-`native_mentions`, `quiet_messages`, `status_color`, `deletion_events` and `delete`. With `-push-url` and
+`native_mentions`, `quiet_messages`, `status_color`, `deletion_events`, `delete`, `structured_blocks` and
+`edit_thread_replies`. With `-push-url` and
 `-push-secret-file` it pushes its events as well. In another terminal:
 
 ```sh
@@ -68,6 +69,8 @@ PASS forbidden_channel
 PASS user_lookup
 PASS direct_message
 PASS direct_message_page
+PASS structured_blocks
+PASS edit_thread_reply
 PASS delete
 PASS poll
 SKIP press: --no-interactive
@@ -91,12 +94,14 @@ cfg := bridge.Config{
 			Styles: []bridge.ButtonStyle{bridge.ButtonStylePrimary, bridge.ButtonStyleSuccess,
 				bridge.ButtonStyleNeutral, bridge.ButtonStyleDanger}},
 		ThreadMessages: new(bridge.CapabilitiesThreadMessagesAll),
+		StructuredBlocks: new(true),
+		EditThreadReplies: new(true),
 		DirectMessages: &bridge.Capabilities_DirectMessages{BotCanStart: true, Pages: new(true)},
 		Delete:         &bridge.Capabilities_Delete{},
 	},
 	UserLookup: bridge.InfoUserLookupLogin,
 }
-b, err := bridge.New(cfg, c) // c implements Messenger, UserFinder, DirectMessenger, DirectMessageEditor and Deleter
+b, err := bridge.New(cfg, c) // c implements Messenger and each advertised optional interface
 
 mux := http.NewServeMux()
 mux.Handle("/v1/", b.Handler())
@@ -114,8 +119,8 @@ never reuses an id that Muster still holds.
 1. Implement [`bridge.Messenger`](https://pkg.go.dev/github.com/muster-io/muster-bridge-go#Messenger): `PostMessage`,
    `EditMessage`, `ReplyInThread`, `CheckChannel` and `AnswerEvent`, each given the name of the bot whose token Muster
    sent. For the features you declare, also `UserFinder` (a `UserLookup` other than `none`), `DirectMessenger`
-   (`Capabilities.DirectMessages`), `DirectMessageEditor` (`Capabilities.DirectMessages.Pages`) and `Deleter`
-   (`Capabilities.Delete`). `bridge.New` refuses a configuration whose
+   (`Capabilities.DirectMessages`), `DirectMessageEditor` (`Capabilities.DirectMessages.Pages`), `Deleter`
+   (`Capabilities.Delete`) and `ThreadReplyEditor` (`Capabilities.EditThreadReplies`). `bridge.New` refuses a configuration whose
    features lack their interface, or whose `info` would not match the protocol, and names the reason.
 2. Answer the messenger's failures with `bridge.TransientError`, `RateLimitedError` (with the wait and the scope),
    `GoneError` (with `bridge.ReasonEditWindowClosed` for an edit the messenger refuses only for the message's age),
@@ -128,20 +133,11 @@ never reuses an id that Muster still holds.
    returns at once, so you confirm a press to your messenger within its deadline whatever Muster does; give the
    messenger's own update id, so that an update it delivers twice is queued once. A direct message that is an Account
    link token becomes an `account_link` event. Other text sent to the bot privately is ignored.
-5. Render either `body` or `layout`. A Root message and a test message carry both; `MessageInput.Layout` and
-   `MessageContent.Layout` are nil when Muster sends none (a Storm summary, a Thread reply, a message of a Route's own
-   template), and the bridge then renders `body`. `layout` is plain data whose values the bridge escapes for its
-   messenger; `owner` and `assignees` name people by the `ref` of an entry of `mentions`, `Ref` being nil where the
-   message carries no Mention. For Root and test messages, a bridge that ignores `layout` keeps working, and so
-   does one that gets a `layout` the specification does not
-   accept (a status key of a later Muster, a missing `ref`): the library drops it, logs a warning with where and why
-   and passes nil, while an error anywhere else still answers `invalid`. `layout.order` (`Layout.Order`, nil when
-   Muster sends none) names the four movable blocks `fields`, `text`, `labels` and `alerts` in the order of the
-   Route's message layout, each once; a block the Route hides keeps its place in `order` and is empty in `layout`. A
-   bridge that renders `layout` natively follows `order`, and one that ignores it keeps its own order; a `layout`
-   without `order`, from an earlier version of Muster, is in the order `fields`, `text`, `labels`, `alerts`.
-   `Example_layout` in [`example_test.go`](example_test.go) renders one in its `order`, skipping a hidden block, and
-   in its own order when `order` is nil.
+5. Render each message once. A Root message, test message or Thread reply always has a complete CommonMark
+   `body`. On create and edit the library checks the required envelope independently and drops the entire optional
+   `layout` on any invalid block. Use `body` when `Layout` is nil. With Compact, follow `Layout.Order` for the movable
+   fields, text, labels and alerts. An earlier sender can omit the order. See [Example_layout](example_test.go)
+   and [structured messages](#structured-messages-and-thread-replies).
 6. Turn Mention markers into native mentions or plain names with `bridge.ReplaceMentions`. Each entry of `mentions`
    has a `Kind`: `user` (also an entry without `kind`), `group` (the group's name in `ExternalId` and `DisplayName`) or
    `everyone` (the symbolic name `channel`, `here`, `all` or `everyone`). To receive groups and everyone, set
@@ -160,6 +156,30 @@ never reuses an id that Muster still holds.
 The package documentation, on [pkg.go.dev](https://pkg.go.dev/github.com/muster-io/muster-bridge-go) and in
 [`doc.go`](doc.go), describes what the library does for every operation; [`example_test.go`](example_test.go) has
 runnable examples.
+
+## Structured messages and Thread replies
+
+Set `Capabilities.StructuredBlocks` to `new(true)` for ordered `Layout.Blocks` on Root messages and tests
+and `ThreadLayout.Blocks` on replies. Older senders can omit the layout. Compact fields and blocks can
+arrive together. Choose one representation. A blocks-only layout has no Compact heading.
+
+Use `bridge.RenderBlocks` as in [ExampleRenderBlocks](example_test.go). Return `false` for an unfamiliar kind or
+format to put its CommonMark fallback in the original position. Each occurrence has its own ID, including repeated
+Labels blocks. The other fields contain plain text. Escape them for your messenger and use the resolved emoji
+of each resolved row. Show the supplied Root title and emoji once. The visibility flags describe the composed
+title. Appending a number or status word could reveal a value the author hid.
+
+Enable edits separately with `Capabilities.EditThreadReplies: new(true)` and implement `ThreadReplyEditor`.
+A missing or false flag leaves the route disabled even if the method exists. Deletion has its own capability.
+For `PATCH /v1/thread-replies/{reply_id}`, check the original bot, channel, parent `MessageId` and `ThreadRef`
+against the exact reply ID your `ReplyInThread` returned. Edit quietly without Mentions. An empty button list
+clears the buttons. Repeated edits succeed. Return `bridge.GoneError` for a lost reply or Thread and include
+`bridge.ReasonEditWindowClosed` for an expired edit window. Never post a replacement. A bare HTTP 404
+does not establish that a message is gone.
+
+The entire escaped JSON request on each of the four operations can occupy up to 4 MiB inclusive.
+The body has a separate limit of `Limits.MaxBodyLength` Unicode code points and the plain Root title
+can have up to 512 code points.
 
 ## Pages by direct message
 
@@ -269,14 +289,15 @@ The Makefile is the only entry point; `make help` lists the targets.
 | `make fmt` | formats the code (gofmt and goimports through golangci-lint) |
 | `make lint` | checks the licence headers, `go.mod` and `go.sum`, and the code with golangci-lint |
 | `make test` | runs the tests of the package and the examples with the race detector, and the coverage gate of 90 % of the package (`models.gen.go` excluded) |
+| `make test-corpus` | downloads and checks the [shared Bridge cases](testdata/profile-blocks/README.md) next to `MUSTER_SPEC_URL` and runs them against the SDK |
 | `make generate`, `make generate-check` | generates `models.gen.go` from `api/bridge.yaml`; fails when it is stale |
 | `make spec-check`, `make spec-sync` | compares `api/bridge.yaml` with Muster's; replaces it and regenerates |
 | `make licenses` | fails on a linked dependency outside MIT, MIT-0, BSD-2-Clause, BSD-3-Clause, Apache-2.0, ISC, 0BSD, Unlicense and CC0-1.0 |
 | `make vulncheck` | finds vulnerable Go code that is called (govulncheck) |
 | `make build` | builds the package, `bin/minimal`, `bin/chat` and `bin/gateway` |
-| `make ci` | `lint`, `generate-check`, `spec-check`, `licenses`, `test` and `build`, as a pull request runs them |
+| `make ci` | `lint`, `generate-check`, `spec-check`, `licenses`, `test`, `test-corpus` and `build` |
 | `make image` | builds the example bridge's image for this machine (`IMAGE`, `muster-example-bridge:dev` by default) and prints its `-help`; needs Docker |
-| `make conformance` | runs `muster bridge check` from `ghcr.io/muster-io/muster:edge` (`MUSTER_IMAGE`) against each messenger example three times: every feature, only `thread_messages`, and interactively with push, and against the gateway example twice: without and with a person acknowledging; Linux with Docker only |
+| `make conformance` | runs `muster bridge check` from `ghcr.io/muster-io/muster:edge` (`MUSTER_IMAGE`) against `minimal` with all four flag pairs and interactive push, `chat` three times and `gateway` twice. Requires Linux and Docker |
 | `make clean` | removes `bin/`: the examples, the coverage profiles and the installed tools |
 
 The pinned tools (golangci-lint, go-licenses, govulncheck, oapi-codegen) are built into `bin/tools/` on first use.
