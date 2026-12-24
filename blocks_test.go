@@ -254,7 +254,8 @@ func TestProfileCorpus(t *testing.T) {
 					b, m, _, _ := newTestBridge(t, enableProfiles)
 					request := maps.Clone(corpus.Requests[op.id])
 					row.apply(op, request, corpus.Legacy)
-					rec := do(t, b.Handler(), op.method, op.path, tokenMain, key("corpus"), string(mustMarshal(request)))
+					wire := mustMarshal(request)
+					rec := do(t, b.Handler(), op.method, op.path, tokenMain, key("corpus"), string(wire))
 					calls := m.recorded()
 					if row.Expected == "reject" {
 						wantProblem(t, rec, row.Status, ClassInvalid)
@@ -266,16 +267,21 @@ func TestProfileCorpus(t *testing.T) {
 					if rec.Code != op.status || len(calls) != 1 {
 						t.Fatalf("got %d %s and %d calls", rec.Code, rec.Body, len(calls))
 					}
-					got := decodeJSON(t, mustMarshal(calls[0].in))
+					got := op.received(t, calls[0])
+					want := decodeJSON(t, wire)
 					if row.Expected == "body" {
-						delete(request, "layout")
+						delete(want, "layout")
 					}
-					if !reflect.DeepEqual(got, request) {
-						t.Fatalf("handler received %v, want %v", got, request)
+					if !reflect.DeepEqual(got, want) {
+						t.Fatalf("handler received %v, want %v", got, want)
+					}
+					if row.Legacy {
+						row.checkLegacy(t, got, corpus.Legacy)
 					}
 					row.checkDisplay(t, calls[0])
 				})
 			}
+			op.checkLimits(t, corpus.Requests[op.id], corpus.Limits)
 		})
 	}
 	for _, row := range corpus.Features {
@@ -293,15 +299,29 @@ func TestProfileCorpus(t *testing.T) {
 	}
 }
 
+func (op profileOperation) received(t *testing.T, call fakeCall) map[string]any {
+	t.Helper()
+	ids := map[string]string{opPostMessage: "", opEditMessage: "m1", opReplyInThread: "m1", opEditThreadReply: "r1"}
+	if call.bot != "main" || call.id != ids[op.id] || !strings.EqualFold(call.method, op.id) {
+		t.Fatalf("%s dispatched to %s with bot %q and ID %q", op.id, call.method, call.bot, call.id)
+	}
+	return decodeJSON(t, mustMarshal(call.in))
+}
+
 func (row profileCase) apply(op profileOperation, request, legacy map[string]any) {
 	layout := map[string]any{}
 	if row.Legacy {
+		request["title"] = "#1 Disk full"
 		layout = maps.Clone(legacy)
+		if row.Name == "attached" {
+			layout["summary"] = ""
+			layout["notices"] = row.Display
+		}
 	}
 	if row.Blocks != nil {
 		layout["blocks"] = row.Blocks
 		if op.root() {
-			layout["show_number"], layout["show_status_word"] = false, false
+			layout["show_number"], layout["show_status_word"] = row.Legacy, false
 		}
 	}
 	if len(layout) != 0 {
@@ -317,6 +337,22 @@ func (row profileCase) apply(op profileOperation, request, legacy map[string]any
 		request["buttons"] = row.Buttons
 	}
 	delete(request, row.Omit)
+}
+
+func (row profileCase) checkLegacy(t *testing.T, got, legacy map[string]any) {
+	t.Helper()
+	layout, ok := got["layout"].(map[string]any)
+	if !ok || got["title"] != "#1 Disk full" {
+		t.Fatalf("missing Compact layout or numbered heading: %v", got)
+	}
+	if row.Name == "attached" {
+		if layout["show_number"] != true || layout["show_status_word"] != false || layout["summary"] != "" ||
+			!reflect.DeepEqual(layout["notices"], []any{"Attached to #7"}) {
+			t.Fatalf("wrong Attached projection: %v", layout)
+		}
+	} else if !reflect.DeepEqual(layout, legacy) {
+		t.Fatalf("Compact projection changed: %v", layout)
+	}
 }
 
 func (row profileCase) checkDisplay(t *testing.T, call fakeCall) {
@@ -420,63 +456,110 @@ func checkProfileFeatures(t *testing.T, m *fakeMessenger, row profileFeatures) {
 func TestProfileLimits(t *testing.T) {
 	for _, op := range profileOperations() {
 		t.Run(op.id, func(t *testing.T) {
-			for _, test := range expectedLimits.JSON {
-				t.Run(fmt.Sprintf("json-%d", test.Size), func(t *testing.T) {
-					raw := op.sizedJSON(t, test.Size)
-					checkProfileLimit(t, op, raw, 500, test.Fits)
-				})
-			}
-			if op.root() {
-				for _, test := range expectedLimits.Title {
-					t.Run(fmt.Sprintf("title-%d", test.Size), func(t *testing.T) {
-						envelope := decodeJSON(t, []byte(op.body))
-						envelope["title"] = strings.Repeat("🔔", test.Size)
-						envelope["emoji"] = "🔴"
-						envelope["body"] = strings.Repeat("界", 500)
-						checkProfileLimit(t, op, string(mustMarshal(envelope)), 500, test.Fits)
-					})
-				}
-			}
-			for _, limit := range expectedLimits.Body {
-				for _, n := range []int{limit - 1, limit, limit + 1} {
-					t.Run(fmt.Sprintf("body-%d/%d", limit, n), func(t *testing.T) {
-						text := "界🔔&<\n" + strings.Repeat("я", n-5)
-						body := withLayout(withBody(op.body, text), op.layout(profileBlocks))
-						checkProfileLimit(t, op, body, limit, n <= limit)
-					})
-				}
-			}
+			op.checkLimits(t, decodeJSON(t, []byte(op.body)), expectedLimits)
 		})
 	}
 }
 
-// A future block may carry extra data. Size it in escaped wire bytes, leaving the visible
-// fallback and body identical. Include the actual addressing, button and Mention fields.
-func (op profileOperation) sizedJSON(t *testing.T, size int) string {
+func (op profileOperation) checkLimits(t *testing.T, request map[string]any, limits profileLimits) {
 	t.Helper()
-	text := "界🔔<&>\n"
-	fields := decodeJSON(t, []byte(withButtons(op.body, 1, "ack.1.signed")))
+	for _, test := range limits.JSON {
+		t.Run(fmt.Sprintf("json-%d", test.Size), func(t *testing.T) {
+			raw := op.sizedJSON(t, request, test.Size)
+			got := checkProfileLimit(t, op, raw, 500, test.Fits)
+			if test.Fits {
+				op.checkSizedPayload(t, got)
+			}
+		})
+	}
+	if op.root() {
+		for _, test := range limits.Title {
+			t.Run(fmt.Sprintf("title-%d", test.Size), func(t *testing.T) {
+				envelope := maps.Clone(request)
+				envelope["title"] = strings.Repeat("🔔", test.Size)
+				envelope["emoji"] = "🔴"
+				envelope["body"] = strings.Repeat("界", 500)
+				checkProfileLimit(t, op, string(mustMarshal(envelope)), 500, test.Fits)
+			})
+		}
+	}
+	for _, limit := range limits.Body {
+		for _, n := range []int{limit - 1, limit, limit + 1} {
+			t.Run(fmt.Sprintf("body-%d/%d", limit, n), func(t *testing.T) {
+				envelope := maps.Clone(request)
+				envelope["body"] = "界🔔&<\n" + strings.Repeat("я", n-5)
+				envelope["layout"] = decodeJSON(t, []byte(op.layout(profileBlocks)))
+				checkProfileLimit(t, op, string(mustMarshal(envelope)), limit, n <= limit)
+			})
+		}
+	}
+}
+
+// Fill a typed field after accounting for all JSON escaping and the complete envelope.
+func (op profileOperation) sizedJSON(t *testing.T, request map[string]any, size int) string {
+	t.Helper()
+	fields := maps.Clone(request)
+	if len(fields["buttons"].([]any)) == 0 {
+		fields["buttons"] = []any{map[string]any{"label": "Ack", "style": "primary", "data": "a1.k1.c2ln"}}
+	}
+	if _, ok := fields["channel_id"]; ok {
+		fields["channel_id"] = "ch-alerts/\"\\界"
+	}
+	if _, ok := fields["thread_ref"]; ok {
+		fields["thread_ref"] = "t-m1/\"\\界"
+	}
 	if op.method == http.MethodPost {
-		text += "[@Alice](muster-mention:a1)"
+		fields["notify"] = true
+		fields["body"] = fields["body"].(string) + " [@Alice](muster-mention:a1)"
 		fields["mentions"] = []any{map[string]any{"ref": "a1", "external_id": "alice", "display_name": "Alice"}}
 	}
-	fields["body"] = text
-	block := map[string]any{"kind": "future", "format": "v2", "id": "x", "fallback": text, "extra": ""}
+	const prefix = "界🔔\"\\<&>\n"
+	block := map[string]any{"kind": "future", "format": "v2", "id": "x", "fallback": fields["body"], "text": prefix}
 	layout := map[string]any{"blocks": []any{block}}
 	if op.root() {
 		layout["show_number"], layout["show_status_word"] = false, false
 	}
 	fields["layout"] = layout
-	padding := size - len(mustMarshal(fields))
-	block["extra"] = strings.Repeat("<", padding/6) + strings.Repeat("x", padding%6)
+	block["text"] = prefix + strings.Repeat("x", size-len(mustMarshal(fields)))
 	wire := string(mustMarshal(fields))
-	if len(wire) != size || !strings.Contains(wire, `\u003c\u0026\u003e`) {
+	if len(wire) != size || strings.HasSuffix(wire, "\n") || !strings.Contains(wire, `界🔔\"\\\u003c\u0026\u003e\nx`) {
 		t.Fatalf("expected %d escaped bytes, got %d", size, len(wire))
 	}
 	return wire
 }
 
-func checkProfileLimit(t *testing.T, op profileOperation, body string, limit int, fits bool) {
+func (op profileOperation) checkSizedPayload(t *testing.T, got map[string]any) {
+	t.Helper()
+	if len(got["buttons"].([]any)) == 0 {
+		t.Fatal("missing buttons")
+	}
+	if op.method == http.MethodPost {
+		mentions := got["mentions"].([]any)
+		if got["notify"] != true || len(mentions) != 1 || mentions[0].(map[string]any)["external_id"] != "alice" ||
+			!strings.Contains(got["body"].(string), "[@Alice](muster-mention:a1)") {
+			t.Fatal("expected a Loud create with a person Mention")
+		}
+	}
+	if (op.id == opPostMessage || op.id == opEditThreadReply) && got["channel_id"] != "ch-alerts/\"\\界" {
+		t.Fatal("incorrect channel address")
+	}
+	if !op.root() && got["thread_ref"] != "t-m1/\"\\界" {
+		t.Fatal("incorrect Thread reference")
+	}
+	if op.id == opEditThreadReply && got["message_id"] != "m1" {
+		t.Fatal("incorrect parent message")
+	}
+	blocks := got["layout"].(map[string]any)["blocks"].([]any)
+	if len(blocks) != 1 {
+		t.Fatalf("got %d blocks, want one", len(blocks))
+	}
+	block := blocks[0].(map[string]any)
+	if block["fallback"] != got["body"] || !strings.HasPrefix(block["text"].(string), "界🔔\"\\<&>\nx") {
+		t.Fatal("expected a complete fallback and padded plain text")
+	}
+}
+
+func checkProfileLimit(t *testing.T, op profileOperation, body string, limit int, fits bool) map[string]any {
 	t.Helper()
 	b, m, _, _ := newTestBridge(t, func(c *Config) {
 		enableProfiles(c)
@@ -488,18 +571,15 @@ func checkProfileLimit(t *testing.T, op profileOperation, body string, limit int
 		if len(m.recorded()) != 0 {
 			t.Fatal("oversized request reached the Messenger")
 		}
-		return
+		return nil
 	}
 	if rec.Code != op.status || len(m.recorded()) != 1 {
 		t.Fatalf("expected one delivery, got %d %s", rec.Code, rec.Body)
 	}
 	request := decodeJSON(t, []byte(body))
-	got := decodeJSON(t, mustMarshal(m.recorded()[0].in))
-	if layout, ok := request["layout"].(map[string]any); ok {
-		first := layout["blocks"].([]any)[0].(map[string]any)
-		delete(first, "extra")
-	}
+	got := op.received(t, m.recorded()[0])
 	if !reflect.DeepEqual(got, request) {
 		t.Fatal("the in-budget request lost a field, a block or some of its content")
 	}
+	return got
 }
