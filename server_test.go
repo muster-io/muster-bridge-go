@@ -8,8 +8,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
 	"reflect"
 	"slices"
 	"strings"
@@ -1371,5 +1375,242 @@ func TestRefusesAnUnknownMentionKind(t *testing.T) {
 		`"mentions":[{"ref":"x1","external_id":"a","display_name":"a","kind":"team"}]`, 1)
 	if rec := do(t, b.Handler(), http.MethodPost, "/v1/messages", tokenMain, key("k1"), body); rec.Code != http.StatusBadRequest {
 		t.Fatalf("a kind outside the specification answered %d", rec.Code)
+	}
+}
+
+func TestEditThreadReplyAddressAndContent(t *testing.T) {
+	b, m, _, _ := newTestBridge(t, func(c *Config) {
+		c.Capabilities = Capabilities{EditThreadReplies: new(true)}
+	})
+	h := b.Handler()
+	const path = "/v1/thread-replies/r%2F%252F%20%E2%9C%85"
+	payload := withLayout(replyEditBody, `{"blocks":`+profileBlocks+`}`)
+	for range 2 {
+		rec := do(t, h, http.MethodPatch, path, tokenOther, nil, payload)
+		if rec.Code != http.StatusOK || rec.Body.String() != `{"truncated":false}` {
+			t.Fatalf("repeated edit answered %d %s", rec.Code, rec.Body)
+		}
+	}
+	for _, bad := range []string{
+		strings.Replace(replyEditBody, `"channel_id":"alerts",`, "", 1),
+		strings.Replace(replyEditBody, `"message_id":"m1",`, "", 1),
+		strings.Replace(replyEditBody, `"thread_ref":"t-m1"`, `"thread_ref":null`, 1),
+		strings.Replace(replyEditBody, `"buttons":[]`, `"buttons":[],"notify":false`, 1),
+		strings.Replace(replyEditBody, `"buttons":[]`, `"buttons":[],"mentions":[]`, 1),
+		withBody(replyEditBody, "[@user](muster-mention:u1)"),
+		withButtons(replyEditBody, 1, "a"),
+	} {
+		rec := do(t, h, http.MethodPatch, path, tokenOther, nil, withLayout(bad, `"broken"`))
+		wantProblem(t, rec, http.StatusBadRequest, ClassInvalid)
+	}
+	long := "/v1/thread-replies/" + strings.Repeat("a", 513)
+	wantProblem(t, do(t, h, http.MethodPatch, long, tokenOther, nil, replyEditBody), http.StatusBadRequest, ClassInvalid)
+	calls := m.recorded()
+	if len(calls) != 2 {
+		t.Fatalf("calls = %+v", calls)
+	}
+	for _, call := range calls {
+		in := call.in.(ThreadReplyEditInput)
+		if call.bot != "other" || call.method != "EditThreadReply" || call.id != "r/%2F ✅" || call.key != "" ||
+			in.ChannelId != "alerts" || in.MessageId != "m1" || in.ThreadRef != "t-m1" || in.Body != "b" ||
+			in.Buttons == nil || len(in.Buttons) != 0 || in.Layout != nil {
+			t.Fatalf("wrong reply or content: %+v", call)
+		}
+	}
+}
+
+func TestEditThreadReplyDropsMentionLayout(t *testing.T) {
+	b, m, _, _ := newTestBridge(t, enableProfiles)
+	layout := `{"blocks":[{"id":"a","kind":"text","format":"plain","fallback":"[@user](muster-mention:u1)"}]}`
+	rec := do(t, b.Handler(), http.MethodPatch, replyEditPath, tokenMain, nil, withLayout(replyEditBody, layout))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("edit = %d %s", rec.Code, rec.Body)
+	}
+	if in := m.recorded()[0].in.(ThreadReplyEditInput); in.Body != "b" || in.Layout != nil {
+		t.Fatalf("edit = %+v", in)
+	}
+}
+
+func TestChannelBlocksNeverApplyToPages(t *testing.T) {
+	b, m, _, _ := newTestBridge(t, enableProfiles)
+	for _, row := range []struct{ method, path, body string }{
+		{http.MethodPost, "/v1/direct-messages", pageBody},
+		{http.MethodPut, "/v1/direct-messages/d1", pageEditBody},
+	} {
+		for _, field := range []string{`"blocks":` + profileBlocks, `"show_number":false`, `"show_status_word":false`} {
+			body := strings.Replace(row.body, `"layout":{`, `"layout":{`+field+",", 1)
+			wantProblem(t, do(t, b.Handler(), row.method, row.path, tokenMain, key("page"), body), http.StatusBadRequest, ClassInvalid)
+		}
+	}
+	if calls := m.recorded(); len(calls) != 0 {
+		t.Fatalf("dispatched a Page with channel fields: %+v", calls)
+	}
+}
+
+type profileClient struct {
+	base  string
+	token string
+}
+
+func (c profileClient) request(t *testing.T, method, path, requestKey, body string, status int) []byte {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), method, c.base+path, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if requestKey != "" {
+		req.Header.Set("Idempotency-Key", requestKey)
+	}
+	client := http.Client{
+		Timeout:       10 * time.Second,
+		Transport:     &http.Transport{DisableKeepAlives: true},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != status {
+		t.Fatalf("%s %s: got %d %s, want %d", method, path, resp.StatusCode, data, status)
+	}
+	return data
+}
+
+func TestExpiredReplyEditHTTP(t *testing.T) {
+	b, m, _, _ := newTestBridge(t, enableProfiles)
+	m.err = GoneError("Reply is too old.", ReasonEditWindowClosed)
+	srv := httptest.NewServer(b.Handler())
+	defer srv.Close()
+	client := profileClient{base: srv.URL, token: tokenMain}
+	data := client.request(t, http.MethodPatch, replyEditPath, "", replyEditBody, http.StatusNotFound)
+	t.Logf("PATCH %s: 404 %s", replyEditPath, data)
+	want := map[string]any{"class": "gone", "status": float64(404), "reason": "edit_window_closed", "title": "Gone", "detail": "Reply is too old."}
+	if !reflect.DeepEqual(decodeJSON(t, data), want) || len(m.recorded()) != 1 || m.count("EditThreadReply") != 1 {
+		t.Fatalf("unexpected refusal or replacement: %s, calls %+v", data, m.recorded())
+	}
+}
+
+// make conformance starts the example and runs this check after the matching checker has finished.
+func TestProfileMinimal(t *testing.T) {
+	mode := os.Getenv("MUSTER_TEST_MINIMAL")
+	switch mode {
+	case "":
+		t.Skip("make conformance supplies the running minimal example")
+	case "minimal-all", "minimal-thread-messages", "minimal-blocks", "minimal-editor":
+	default:
+		t.Fatalf("unknown example mode %q", mode)
+	}
+	address := os.Getenv("MUSTER_TEST_ADDR")
+	host, _, err := net.SplitHostPort(address)
+	if err != nil || host != "localhost" && !net.ParseIP(host).IsLoopback() {
+		t.Fatal("the conformance example must listen on loopback")
+	}
+	dir, err := os.OpenRoot(os.Getenv("MUSTER_TEST_DIR"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dir.Close() }()
+	token, err := dir.ReadFile("token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := profileClient{base: "http://" + address, token: strings.TrimSpace(string(token))}
+	send := client.request
+	all := mode == "minimal-all"
+	blocks, editor := all || mode == "minimal-blocks", all || mode == "minimal-editor"
+	info := decodeJSON(t, send(t, http.MethodGet, "/v1/info", "", "", http.StatusOK))
+	caps := info["capabilities"].(map[string]any)
+	if (caps["structured_blocks"] == true) != blocks || (caps["edit_thread_replies"] == true) != editor || (caps["delete"] != nil) != all {
+		t.Fatalf("%s capabilities %v", mode, caps)
+	}
+
+	// The earlier envelope still works. A structured edit uses the composed title once and
+	// retains the middle fallback. A damaged layout selects the complete body instead.
+	post := send(t, http.MethodPost, "/v1/messages", "old-v1", withBody(postBody, "legacy-body"), http.StatusCreated)
+	root := decodeJSON(t, post)["message_id"].(string)
+	path := "/v1/messages/" + url.PathEscape(root)
+	const ordered = "a: 1\n\n**B**\n\nc: 3"
+	edit := strings.Replace(withBody(editBody, ordered), "#42 HighErrorRate", "Custom", 1)
+	send(t, http.MethodPatch, path, "", withLayout(edit, `{"show_number":false,"show_status_word":false,"blocks":`+profileBlocks+`}`), http.StatusOK)
+	reply := withLayout(withBody(replyBody, "whole-reply"), `{"blocks":`+damagedBlocks+`}`)
+	if all {
+		reply = withButtons(reply, 1, "before")
+	}
+	first := decodeJSON(t, send(t, http.MethodPost, path+"/thread-replies", "reply-1", reply, http.StatusCreated))
+	id, ref := first["message_id"].(string), first["thread_ref"].(string)
+	sibling := decodeJSON(t, send(t, http.MethodPost, path+"/thread-replies", "reply-2", reply, http.StatusCreated))["message_id"].(string)
+	if id == sibling || id == root || ref == "" {
+		t.Fatalf("invalid reply identity %q, sibling %q, root %q, ref %q", id, sibling, root, ref)
+	}
+	patch := "/v1/thread-replies/" + url.PathEscape(id)
+	payloadFor := func(channel, parent, thread string) string {
+		return withLayout(string(mustMarshal(ThreadReplyEditInput{
+			ChannelId: channel, MessageId: parent, ThreadRef: thread, Body: ordered, Buttons: []Button{},
+		})), `{"blocks":`+profileBlocks+`}`)
+	}
+	payload := payloadFor("alerts", root, ref)
+	wantRefusal := func(target, body string, status int, class string) {
+		t.Helper()
+		problem := decodeJSON(t, send(t, http.MethodPatch, target, "", body, status))
+		if problem["class"] != class {
+			t.Fatalf("wrong problem for %s: %v", target, problem)
+		}
+	}
+	press := func(message string, status int) {
+		t.Helper()
+		send(t, http.MethodPost, "/demo/press", "", fmt.Sprintf(`{"message_id":%q,"user":"alice"}`, message), status)
+	}
+	wantRefusal("/v1/messages/"+url.PathEscape(id), editBody, http.StatusBadRequest, "invalid")
+	if editor {
+		wantRefusal("/v1/thread-replies/"+url.PathEscape(root), payload, http.StatusBadRequest, "invalid")
+		wantRefusal("/v1/thread-replies/unknown", payload, http.StatusBadRequest, "invalid")
+		wantRefusal(patch, payloadFor("nobot", root, ref), http.StatusForbidden, "forbidden")
+		wantRefusal(patch, payloadFor("ops", root, ref), http.StatusBadRequest, "invalid")
+		wantRefusal(patch, payloadFor("alerts", sibling, ref), http.StatusBadRequest, "invalid")
+		wantRefusal(patch, payloadFor("alerts", root, "wrong"), http.StatusBadRequest, "invalid")
+		if all {
+			press(id, http.StatusNoContent)
+		}
+		for range 2 {
+			send(t, http.MethodPatch, patch, "", payload, http.StatusOK)
+		}
+	} else {
+		wantRefusal(patch, payload, http.StatusNotFound, "invalid")
+	}
+	if all {
+		press(id, http.StatusBadRequest)
+		press(sibling, http.StatusNoContent)
+		send(t, http.MethodDelete, "/v1/messages/"+url.PathEscape(sibling), "", "", http.StatusNoContent)
+		wantRefusal("/v1/thread-replies/"+url.PathEscape(sibling), payload, http.StatusNotFound, "gone")
+		send(t, http.MethodDelete, path, "", "", http.StatusNoContent)
+		wantRefusal(patch, payload, http.StatusNotFound, "gone")
+	}
+	log, err := dir.ReadFile(mode + "-example.log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var edits int
+	for _, line := range strings.Split(string(log), "\n") {
+		if strings.Contains(line, "minimal: thread reply edited") && strings.Contains(line, "message_id="+id+" ") {
+			edits++
+			if !strings.Contains(line, fmt.Sprintf("notify=false blocks=%t body=%q", blocks, ordered)) {
+				t.Fatalf("wrong edited content: %s", line)
+			}
+		}
+	}
+	if (editor && edits != 2) || (!editor && edits != 0) ||
+		!strings.Contains(string(log), "body=legacy-body ") ||
+		!strings.Contains(string(log), fmt.Sprintf("title=Custom blocks=%t body=%q", blocks, ordered)) ||
+		!strings.Contains(string(log), "blocks=false body=whole-reply ") {
+		t.Fatalf("%s: unexpected display or edit count (%d)", mode, edits)
 	}
 }

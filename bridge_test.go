@@ -234,6 +234,11 @@ func (m *fakeMessenger) ReplyInThread(ctx context.Context, bot, id string, in Th
 	return ThreadReplyPosted{MessageId: "r1", ThreadRef: "t-" + id}, nil
 }
 
+func (m *fakeMessenger) EditThreadReply(ctx context.Context, bot, id string, in ThreadReplyEditInput) (MessageEdited, error) {
+	m.record(ctx, fakeCall{method: "EditThreadReply", bot: bot, id: id, in: in})
+	return MessageEdited{}, m.err
+}
+
 func (m *fakeMessenger) CheckChannel(ctx context.Context, bot, id string) (string, error) {
 	m.record(ctx, fakeCall{method: "CheckChannel", bot: bot, id: id})
 	if m.err != nil {
@@ -867,5 +872,84 @@ func TestConfigEveryoneMentionsReplacesCapabilities(t *testing.T) {
 				t.Fatalf("everyone_mentions = %s, want %s", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestProfileOldMessenger(t *testing.T) {
+	for _, row := range []struct {
+		name   string
+		blocks bool
+	}{
+		{"00", false},
+		{"10", true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			cfg := testConfig(newFakeClock(), io.Discard)
+			cfg.UserLookup = InfoUserLookupNone
+			cfg.Capabilities = Capabilities{StructuredBlocks: new(row.blocks), EditThreadReplies: new(false)}
+			m := &fakeMessenger{}
+			b, err := New(cfg, onlyMessenger{m})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = b.Close(context.Background()) }()
+			h := b.Handler()
+			info := do(t, h, http.MethodGet, "/v1/info", tokenMain, nil, "")
+			caps := decodeJSON(t, info.Body.Bytes())["capabilities"].(map[string]any)
+			if caps["structured_blocks"] != row.blocks || caps["edit_thread_replies"] != false || caps["delete"] != nil {
+				t.Fatalf("capabilities = %v", caps)
+			}
+
+			for _, op := range profileOperations() {
+				if op.id == opEditThreadReply {
+					wantProblem(t, do(t, h, op.method, op.path, tokenMain, nil, op.body), http.StatusNotFound, ClassInvalid)
+					continue
+				}
+				for _, variant := range []string{"legacy", "blocks", "damaged"} {
+					body := op.body
+					switch variant {
+					case "blocks":
+						body = withLayout(body, op.layout(profileBlocks))
+					case "damaged":
+						body = withLayout(body, op.layout(damagedBlocks))
+					}
+					rec := do(t, h, op.method, op.path, tokenMain, key(op.id+"-"+variant), body)
+					if rec.Code != op.status {
+						t.Fatalf("%s %s: %d %s", op.id, variant, rec.Code, rec.Body)
+					}
+					calls := m.recorded()
+					last := calls[len(calls)-1]
+					wantBlocks := row.blocks && variant == "blocks"
+					got, layout := profileContent(t, last)
+					if got != "b" || (layout != nil) != wantBlocks {
+						t.Fatalf("%s %s: got %q with layout %s, want body b and blocks %t", op.id, variant, got, layout, wantBlocks)
+					}
+				}
+			}
+			if calls := m.recorded(); len(calls) != 9 || m.count("PostMessage") != 3 || m.count("EditMessage") != 3 ||
+				m.count("ReplyInThread") != 3 {
+				t.Fatalf("calls = %+v", calls)
+			}
+		})
+	}
+}
+
+func TestThreadReplyEditorCapability(t *testing.T) {
+	cfg := testConfig(newFakeClock(), io.Discard)
+	cfg.UserLookup, cfg.Capabilities = InfoUserLookupNone, Capabilities{EditThreadReplies: new(true)}
+	if _, err := New(cfg, onlyMessenger{&fakeMessenger{}}); err == nil ||
+		!strings.Contains(err.Error(), "capabilities.edit_thread_replies needs a Messenger that implements ThreadReplyEditor") {
+		t.Fatalf("configuration without an editor: %v", err)
+	}
+	for _, flag := range []*bool{nil, new(false)} {
+		b, m, _, _ := newTestBridge(t, func(c *Config) {
+			c.Capabilities.EditThreadReplies = flag
+			c.Capabilities.StructuredBlocks = new(true)
+		})
+		rec := do(t, b.Handler(), http.MethodPatch, replyEditPath, tokenMain, nil, replyEditBody)
+		wantProblem(t, rec, http.StatusNotFound, ClassInvalid)
+		if calls := m.recorded(); len(calls) != 0 {
+			t.Fatalf("editor called without the capability: %+v", calls)
+		}
 	}
 }

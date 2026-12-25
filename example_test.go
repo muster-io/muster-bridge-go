@@ -307,6 +307,9 @@ func renderLayout(in bridge.MessageInput) string {
 	if l == nil {
 		return in.Body
 	}
+	if l.Blocks != nil {
+		return in.Emoji + " " + in.Title + "\n" + bridge.RenderBlocks(in.Body, *l.Blocks, nil)
+	}
 	mentions := map[string]bridge.Mention{}
 	for _, m := range in.Mentions {
 		mentions[m.Ref] = m
@@ -461,6 +464,38 @@ func Example_layout() {
 	// Severity: critical
 	// Acknowledged by @U1
 	// Open in Muster: https://muster.example.org/alert-groups/42
+}
+
+// A plain text messenger knows how to render a service announcement. It keeps a new
+// block kind in place through its CommonMark fallback. A missing fallback anywhere
+// causes the complete body to be shown once.
+func ExampleRenderBlocks() {
+	blocks := []bridge.StructuredBlock{
+		{Id: "a", Kind: "service", Format: "plain", Text: new("Started"), Fallback: "Started"},
+		{Id: "b", Kind: "future", Format: "new", Fallback: "**Important**"},
+		{Id: "c", Kind: "service", Format: "plain", Text: new("Finished"), Fallback: "Finished"},
+	}
+	render := func(block bridge.StructuredBlock) (string, bool) {
+		if block.Kind == "service" && block.Format == "plain" && block.Text != nil {
+			return "• " + *block.Text, true
+		}
+		return "", false
+	}
+	const body = "Started\n\n**Important**\n\nFinished"
+	fmt.Println(bridge.RenderBlocks(body, blocks, render))
+	blocks[2].Fallback = ""
+	fmt.Println(bridge.RenderBlocks(body, blocks, render))
+	// Output:
+	// • Started
+	//
+	// **Important**
+	//
+	// • Finished
+	// Started
+	//
+	// **Important**
+	//
+	// Finished
 }
 
 // inbox is a messenger's direct chat with one person, whose user id doubles as the chat id.

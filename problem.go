@@ -136,6 +136,7 @@ var (
 		opEditMessage:       {ClassInvalid, ClassForbidden, ClassGone, ClassRateLimited, ClassTransient},
 		opDeleteMessage:     {ClassForbidden, ClassRateLimited, ClassTransient},
 		opReplyInThread:     {ClassInvalid, ClassForbidden, ClassGone, ClassRateLimited, ClassTransient},
+		opEditThreadReply:   {ClassInvalid, ClassForbidden, ClassGone, ClassRateLimited, ClassTransient},
 		opCheckChannel:      {ClassForbidden, ClassRateLimited, ClassTransient},
 		opFindUsers:         {ClassInvalid, ClassRateLimited, ClassTransient},
 		opSendDirectMessage: {ClassInvalid, ClassForbidden, ClassRateLimited, ClassTransient},

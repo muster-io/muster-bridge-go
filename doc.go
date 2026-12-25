@@ -45,6 +45,9 @@
 //
 //   - getInfo answers the info that [New] built from the [Config].
 //   - postMessage, editMessage, replyInThread, checkChannel and answerEvent call the [Messenger].
+//   - editThreadReply calls [ThreadReplyEditor] when Capabilities.EditThreadReplies is true.
+//     The handler verifies the reply ID, bot, channel, parent and Thread reference and edits quietly.
+//     [GoneError] with [ReasonEditWindowClosed] reports an expired window. Never post a replacement.
 //   - findUsers calls [UserFinder], served when Config.UserLookup is not InfoUserLookupNone.
 //   - sendDirectMessage calls [DirectMessenger], served with Capabilities.DirectMessages.
 //   - editDirectMessage calls [DirectMessageEditor], served with Capabilities.DirectMessages.Pages.
@@ -55,8 +58,8 @@
 // interface the Messenger lacks.
 //
 // Before it calls the Messenger, the library refuses as 400 invalid a request that does not match the specification
-// (except for a layout that alone does not match on a Root or test message, see Layout),
-// a request body over 4 MiB, a body longer than Limits.MaxBodyLength characters, buttons sent to a bridge without
+// (except for an unusable optional channel layout, see Layout), a JSON request over 4 MiB including escaping,
+// a Root title over 512 code points, a body beyond Limits.MaxBodyLength code points, buttons sent to a bridge without
 // buttons, more buttons than MaxPerMessage and button data longer than DataMaxBytes. It checks every answer of the
 // Messenger against the specification too; one that does not match is logged and answered as transient.
 //
@@ -110,18 +113,21 @@
 //
 // # Layout
 //
-// A [MessageInput] and a [MessageContent] carry the message twice: as CommonMark in Body, and, for a Root message and a
-// test message, as structured data in Layout, a [*Layout] that is nil when Muster sends none. A bridge renders either
-// Body or Layout; one that ignores Layout is unaffected, and one that renders Layout renders Body when Layout is nil,
-// as it is for a Storm summary, a Thread reply, a Root message that a template of the Route renders, and a message of
-// an earlier version of Muster. The library passes Layout to [Messenger.PostMessage] and [Messenger.EditMessage]
-// unchanged, after it has checked it against the specification. A Layout that does not match it, while the rest of the
-// request does, is dropped: the message is accepted, the Messenger gets a nil Layout and renders Body, and the library
-// logs one warning with where and why, never the content. Its values are plain text, never CommonMark: the
-// bridge escapes them for its messenger. [Layout.Assignees] and [Layout.Owner] name people by the Ref of an entry of
-// the envelope's Mentions, never by a marker in the text; Ref is nil where the message carries no Mention of the
-// person, and always in an edit, and the bridge then writes the Name. The test mark of a test message is the first of
-// its Notices. A [LayoutLink]'s Url may be an IRI.
+// Root messages, tests and Thread replies always carry a complete CommonMark Body. Their optional
+// layout is checked separately on both create and edit. A malformed envelope fails even if the layout
+// is unusable. A missing or damaged layout gives the [Messenger] a nil Layout. Show Body once in that case.
+//
+// Set Capabilities.StructuredBlocks to new(true) to receive ordered [StructuredBlock] values in
+// [Layout.Blocks] and [ThreadLayout.Blocks]. [RenderBlocks] uses each unfamiliar block's CommonMark
+// Fallback in place. The remaining fields are plain text. Keep repeated kinds in order and use each
+// resolved row's own ResolvedEmoji. Show the supplied Root Title and Emoji once. ShowNumber and
+// ShowStatusWord describe what is already present. A blocks-only layout has no Compact heading.
+// Thread editing, structured blocks and deletion can each be enabled independently.
+//
+// When a Root or test message also has a Compact layout, choose one representation. In Compact,
+// [Layout.Assignees] and [Layout.Owner] name people by the Ref of an entry in Mentions. Use the
+// Name for a nil Ref, including in edits. The first notice of a test message is the test mark.
+// A [LayoutLink]'s Url may be an IRI.
 //
 // [Layout.Order] names the four movable blocks of the message in the order of the Route's message layout, each once:
 // [LayoutBlockLayoutBlockFields], [LayoutBlockLayoutBlockText] (Summary and Description), [LayoutBlockLayoutBlockLabels]

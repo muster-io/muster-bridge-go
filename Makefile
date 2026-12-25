@@ -31,6 +31,7 @@ OAPI_CODEGEN := $(TOOLS)/oapi-codegen-$(OAPI_CODEGEN_VERSION)
 
 MUSTER_SPEC_URL ?= https://raw.githubusercontent.com/muster-io/muster/master/api/bridge.yaml
 MUSTER_IMAGE ?= ghcr.io/muster-io/muster:edge
+PROFILE_CORPUS := $(dir $(MUSTER_SPEC_URL))testdata/profile-blocks/corpus.json
 IMAGE ?= muster-example-bridge:dev
 ALLOWED_LICENSES := MIT,MIT-0,BSD-2-Clause,BSD-3-Clause,Apache-2.0,ISC,0BSD,Unlicense,CC0-1.0
 COVERAGE_MIN := 90
@@ -41,17 +42,24 @@ PUSH_LISTEN := 127.0.0.1:18096
 CONFORMANCE_DIR := $(BIN)/conformance
 CHECK_FLAGS := --token-file /token --channel alerts --forbidden-channel nobot --handle alice
 GATEWAY_FLAGS := --token-file /token --contact +10000000001
+# The 0.2.5 checker predates the two optional steps. Keep both sets exact.
+PROFILE_STEPS := structured_blocks edit_thread_reply
+ifeq ($(CHECKER_VERSION),0.2.5)
+PROFILE_STEPS :=
+endif
 STEPS := info channel_check post replayed_key buttons edit thread_reply thread_ref forbidden_channel user_lookup \
-	direct_message direct_message_page delete poll press push answer notification notification_acknowledged
+	direct_message direct_message_page $(PROFILE_STEPS) delete poll press push answer notification notification_acknowledged
 GATEWAY_SKIP := notification notification_acknowledged
 RUN1_SKIP := press push $(GATEWAY_SKIP)
-RUN2_SKIP := buttons user_lookup direct_message direct_message_page delete press push $(GATEWAY_SKIP)
+RUN2_SKIP := buttons user_lookup direct_message direct_message_page delete press push $(GATEWAY_SKIP) $(PROFILE_STEPS)
+BLOCKS_SKIP := $(filter-out structured_blocks,$(RUN2_SKIP))
+EDITOR_SKIP := $(filter-out edit_thread_reply,$(RUN2_SKIP))
 RUN1_PASS := $(filter-out $(RUN1_SKIP),$(STEPS))
 RUN2_PASS := $(filter-out $(RUN2_SKIP),$(STEPS))
 # The chat example sends Account link codes only.
-CHAT_SKIP := $(RUN1_SKIP) direct_message_page
+CHAT_SKIP := $(RUN1_SKIP) direct_message_page $(PROFILE_STEPS)
 CHAT_PASS := $(filter-out $(CHAT_SKIP),$(STEPS))
-CHAT_SKIP_INTERACTIVE := $(GATEWAY_SKIP) direct_message_page
+CHAT_SKIP_INTERACTIVE := $(GATEWAY_SKIP) direct_message_page $(PROFILE_STEPS)
 CHAT_PASS_INTERACTIVE := $(filter-out $(CHAT_SKIP_INTERACTIVE),$(STEPS))
 # A bridge whose only role is gateway passes these and skips the steps of the role messenger.
 GATEWAY_PASS := info poll answer notification
@@ -59,7 +67,7 @@ GATEWAY_SKIP_RUN := $(filter-out $(GATEWAY_PASS),$(STEPS))
 GATEWAY_PASS_INTERACTIVE := $(GATEWAY_PASS) notification_acknowledged
 GATEWAY_SKIP_INTERACTIVE := $(filter-out $(GATEWAY_PASS_INTERACTIVE),$(STEPS))
 
-.PHONY: help fmt lint test generate generate-check spec-check spec-sync licenses vulncheck build ci image conformance \
+.PHONY: help fmt lint test test-corpus generate generate-check spec-check spec-sync licenses vulncheck build ci image conformance \
 	clean
 
 help: ## List the targets
@@ -84,6 +92,11 @@ test: ## Run the tests of the package and the examples with the race detector, a
 		printf "coverage of the package, models.gen.go excluded: %s%% (minimum %s%%)\n", $$3, min; \
 		if ($$3 + 0 < min) exit 1 }'
 	$(GO) test -race ./examples/...
+
+test-corpus: ## Replay the shared Bridge cases next to MUSTER_SPEC_URL, checking their digest in TestProfileCorpus
+	@mkdir -p $(BIN)
+	$(CURL) -fsSL --retry 3 "$(PROFILE_CORPUS)" -o $(BIN)/profile-blocks.json
+	MUSTER_TEST_CORPUS=1 $(GO) test -race -count=1 -v -run '^TestProfileCorpus$$' .
 
 generate: $(OAPI_CODEGEN) ## Generate models.gen.go from api/bridge.yaml
 	$(OAPI_CODEGEN) -config api/codegen.yaml api/bridge.yaml
@@ -144,13 +157,13 @@ build: ## Build the package, and the examples into bin/minimal, bin/chat and bin
 	$(GO) build -o $(BIN)/chat ./examples/chat
 	$(GO) build -o $(BIN)/gateway ./examples/gateway
 
-ci: lint generate-check spec-check licenses test build ## The checks of a pull request, locally (vulncheck, image and conformance run in their own CI jobs)
+ci: lint generate-check spec-check licenses test test-corpus build ## The checks of a pull request, locally (vulncheck, image and conformance run in their own CI jobs)
 
 image: ## Build the example bridge's image as IMAGE for this machine's platform (Docker) and print its -help
 	$(DOCKER) build -f examples/chat/Dockerfile -t $(IMAGE) .
 	$(DOCKER) run --rm $(IMAGE) -help
 
-conformance: ## Run muster bridge check from MUSTER_IMAGE against the three examples (Linux, Docker)
+conformance: test-corpus ## Run muster bridge check from MUSTER_IMAGE against the three examples (Linux, Docker)
 	@sh -c "$$CONFORMANCE_SH"
 
 clean: ## Remove bin/: the examples, the coverage profiles and the installed tools
@@ -204,9 +217,8 @@ fi
 endef
 export HEADER_CHECK_SH
 
-# The conformance check: examples/minimal and examples/chat against muster bridge check of MUSTER_IMAGE, three runs
-# each, and examples/gateway, two runs, every run with the steps it must pass and skip. Docker's host network makes it
-# Linux only.
+# Five runs of minimal, three of chat and two of gateway against muster bridge check.
+# Docker's host network makes this Linux only.
 define CONFORMANCE_SH
 unset BRIDGE_TOKEN BRIDGE_PUSH_URL BRIDGE_PUSH_SECRET BRIDGE_FEATURES
 dir=$(abspath $(CONFORMANCE_DIR))
@@ -325,9 +337,16 @@ interactive() {
 	verify "$$1" "$$status" "$$6" "$$7"
 }
 
+# Exercise the running example with v1 messages and inspect the effects of accepted and refused edits.
+profile_example() {
+	MUSTER_TEST_MINIMAL="$$1" MUSTER_TEST_ADDR="$(EXAMPLE_LISTEN)" MUSTER_TEST_DIR="$$dir" \
+		$(GO) test -race -count=1 -v -run '^TestProfileMinimal$$' . || failed=1
+}
+
 echo "== minimal 1: every feature, --no-interactive"
 if start minimal-all "$$minimal"; then
 	unattended minimal-all "$(RUN1_PASS)" "$(RUN1_SKIP)" "$(CHECK_FLAGS)"
+	profile_example minimal-all
 else
 	failed=1
 fi
@@ -336,12 +355,31 @@ stop
 echo "== minimal 2: BRIDGE_FEATURES=thread_messages, --no-interactive"
 if start minimal-thread-messages env BRIDGE_FEATURES=thread_messages "$$minimal"; then
 	unattended minimal-thread-messages "$(RUN2_PASS)" "$(RUN2_SKIP)" "$(CHECK_FLAGS)"
+	profile_example minimal-thread-messages
 else
 	failed=1
 fi
 stop
 
-echo "== minimal 3: every feature, interactive, the example pushing to the check's listener"
+echo "== minimal 3: structured blocks without reply editing"
+if start minimal-blocks env BRIDGE_FEATURES=thread_messages,structured_blocks "$$minimal"; then
+	unattended minimal-blocks "$(filter-out $(BLOCKS_SKIP),$(STEPS))" "$(BLOCKS_SKIP)" "$(CHECK_FLAGS)"
+	profile_example minimal-blocks
+else
+	failed=1
+fi
+stop
+
+echo "== minimal 4: reply editing without structured blocks"
+if start minimal-editor env BRIDGE_FEATURES=thread_messages,edit_thread_replies "$$minimal"; then
+	unattended minimal-editor "$(filter-out $(EDITOR_SKIP),$(STEPS))" "$(EDITOR_SKIP)" "$(CHECK_FLAGS)"
+	profile_example minimal-editor
+else
+	failed=1
+fi
+stop
+
+echo "== minimal 5: every feature, interactive, the example pushing to the check's listener"
 if start minimal-interactive "$$minimal" -push-url http://$(PUSH_LISTEN)/ -push-secret-file "$$dir/push-secret"; then
 	interactive minimal-interactive press message_id http://$(EXAMPLE_LISTEN)/demo/press \
 		'{"message_id":"%s","user":"alice"}' "$(filter-out $(GATEWAY_SKIP),$(STEPS))" "$(GATEWAY_SKIP)" "$(CHECK_FLAGS)"

@@ -395,3 +395,35 @@ func TestUndefinedReasonIsNotSent(t *testing.T) {
 		t.Fatalf("%d mistakes logged: %s", n, log)
 	}
 }
+
+func TestEditThreadReplyProblems(t *testing.T) {
+	for _, row := range []struct {
+		name   string
+		err    *Error
+		status int
+	}{
+		{"invalid", InvalidError("Unsupported button."), http.StatusBadRequest},
+		{"forbidden", ForbiddenError("Bot not in channel."), http.StatusForbidden},
+		{"gone", GoneError("Reply missing."), http.StatusNotFound},
+		{"expired", GoneError("Too old.", ReasonEditWindowClosed), http.StatusNotFound},
+		{"limited", RateLimitedError(1500*time.Millisecond, ProblemScopeBot, "Slow down."), http.StatusTooManyRequests},
+		{"transient", TransientError("Try later."), http.StatusInternalServerError},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			b, m, _, _ := newTestBridge(t, enableProfiles)
+			m.err = row.err
+			rec := do(t, b.Handler(), http.MethodPatch, replyEditPath, tokenMain, nil, replyEditBody)
+			p := wantProblem(t, rec, row.status, row.err.Class)
+			if detailOf(p) != row.err.Detail || (p.Reason != nil) != (row.err.Reason != "") ||
+				(p.Reason != nil && *p.Reason != row.err.Reason) {
+				t.Fatalf("lost detail or reason: %s", rec.Body)
+			}
+			if row.err.Class == ClassRateLimited && (rec.Header().Get("Retry-After") != "2" || p.Scope == nil || *p.Scope != ProblemScopeBot) {
+				t.Fatalf("lost rate limit: %v %s", rec.Header(), rec.Body)
+			}
+			if calls := m.recorded(); len(calls) != 1 || calls[0].method != "EditThreadReply" || calls[0].id != "r1" {
+				t.Fatalf("expected one edit without a replacement: %+v", calls)
+			}
+		})
+	}
+}

@@ -9,7 +9,8 @@
 //
 // It offers every feature, or with BRIDGE_FEATURES only those it lists, comma-separated: buttons, thread_messages,
 // direct_messages (including Pages and user_lookup login), private_answers, native_mentions, quiet_messages,
-// status_color, deletion_events and delete. Outside the protocol it serves POST /demo/press {"message_id", "user"},
+// status_color, deletion_events, delete, structured_blocks and edit_thread_replies.
+// Outside the protocol it serves POST /demo/press {"message_id", "user"},
 // which presses the first button of the message as the person with that login. Unlike the protocol, which needs the
 // token, it has no authentication of its own: the example listens on loopback by default.
 package main
@@ -39,7 +40,7 @@ import (
 const botName = "main"
 
 var featureNames = []string{"buttons", "thread_messages", "direct_messages", "private_answers", "native_mentions",
-	"quiet_messages", "status_color", "deletion_events", "delete"}
+	"quiet_messages", "status_color", "deletion_events", "delete", "structured_blocks", "edit_thread_replies"}
 
 func main() {
 	listen := flag.String("listen", "127.0.0.1:18095", "the address to listen on")
@@ -121,7 +122,8 @@ func configure(tokenFile, channels, users, pushURL, pushSecretFile string, log *
 	}
 	for name, field := range map[string]**bool{"native_mentions": &caps.NativeMentions,
 		"quiet_messages": &caps.QuietMessages, "status_color": &caps.StatusColor,
-		"deletion_events": &caps.DeletionEvents} {
+		"deletion_events": &caps.DeletionEvents, "structured_blocks": &caps.StructuredBlocks,
+		"edit_thread_replies": &caps.EditThreadReplies} {
 		if on[name] {
 			*field = new(true)
 		}
@@ -231,7 +233,9 @@ func serve(addr string, b *bridge.Bridge, c *chat, log *slog.Logger) error {
 
 // message is a message of the bot, or a reply in the Thread of its root.
 type message struct {
+	bot     string
 	channel string
+	parent  string
 	root    string
 	title   string
 	body    string
@@ -265,6 +269,7 @@ var (
 	_ bridge.DirectMessenger     = (*chat)(nil)
 	_ bridge.DirectMessageEditor = (*chat)(nil)
 	_ bridge.Deleter             = (*chat)(nil)
+	_ bridge.ThreadReplyEditor   = (*chat)(nil)
 )
 
 var errNoMessage = bridge.GoneError("No message has this id.")
@@ -276,9 +281,11 @@ func (c *chat) PostMessage(_ context.Context, bot string, in bridge.MessageInput
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	id := c.nextID()
-	c.messages[id] = &message{channel: in.ChannelId, title: in.Title, body: in.Body, buttons: in.Buttons}
+	body := rootBody(in.Body, in.Layout)
+	c.messages[id] = &message{bot: bot, channel: in.ChannelId, title: in.Title, body: body, buttons: in.Buttons}
 	c.log.Info("minimal: message posted", "bot", bot, "message_id", id, "channel", in.ChannelId, "kind", in.Kind,
-		"status", in.Status, "title", in.Title, "body", c.mentions(in.Body, in.Mentions), "buttons", labels(in.Buttons))
+		"status", in.Status, "emoji", in.Emoji, "title", in.Title, "blocks", in.Layout != nil && in.Layout.Blocks != nil,
+		"body", c.mentions(body, in.Mentions), "buttons", labels(in.Buttons))
 	return bridge.MessagePosted{MessageId: id}, nil
 }
 
@@ -287,12 +294,15 @@ func (c *chat) EditMessage(_ context.Context, bot, messageID string, in bridge.M
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	m := c.find(messageID)
-	if m == nil {
+	if m == nil || m.bot != bot {
 		return bridge.MessageEdited{}, errNoMessage
 	}
-	m.title, m.body, m.buttons = in.Title, in.Body, in.Buttons
-	c.log.Info("minimal: message edited", "bot", bot, "message_id", messageID, "status", in.Status, "title", in.Title,
-		"body", in.Body, "buttons", labels(in.Buttons))
+	if m.root != "" {
+		return bridge.MessageEdited{}, bridge.InvalidError("Use editThreadReply for a Thread reply.")
+	}
+	m.title, m.body, m.buttons = in.Title, rootBody(in.Body, in.Layout), in.Buttons
+	c.log.Info("minimal: message edited", "bot", bot, "message_id", messageID, "status", in.Status, "emoji", in.Emoji,
+		"title", in.Title, "blocks", in.Layout != nil && in.Layout.Blocks != nil, "body", m.body, "buttons", labels(in.Buttons))
 	return bridge.MessageEdited{}, nil
 }
 
@@ -301,7 +311,7 @@ func (c *chat) ReplyInThread(_ context.Context, bot, messageID string, in bridge
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	parent := c.find(messageID)
-	if parent == nil {
+	if parent == nil || parent.bot != bot {
 		return bridge.ThreadReplyPosted{}, errNoMessage
 	}
 	root := messageID
@@ -309,11 +319,66 @@ func (c *chat) ReplyInThread(_ context.Context, bot, messageID string, in bridge
 		root = parent.root
 	}
 	id := c.nextID()
-	c.messages[id] = &message{channel: parent.channel, root: root, body: in.Body, buttons: in.Buttons}
+	body := replyBody(in.Body, in.Layout)
+	c.messages[id] = &message{bot: bot, channel: parent.channel, parent: messageID, root: root, body: body, buttons: in.Buttons}
 	ref := "t-" + root
 	c.log.Info("minimal: thread reply posted", "bot", bot, "message_id", id, "thread_ref", ref, "notify", in.Notify,
-		"body", c.mentions(in.Body, in.Mentions), "buttons", labels(in.Buttons))
+		"blocks", in.Layout != nil, "body", c.mentions(body, in.Mentions), "buttons", labels(in.Buttons))
 	return bridge.ThreadReplyPosted{MessageId: id, ThreadRef: ref}, nil
+}
+
+func (c *chat) EditThreadReply(_ context.Context, bot, replyID string, in bridge.ThreadReplyEditInput) (
+	bridge.MessageEdited, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.channels[in.ChannelId] {
+		return bridge.MessageEdited{}, bridge.ForbiddenError("The bot has not joined this channel.")
+	}
+	reply := c.messages[replyID]
+	if reply == nil || reply.root == "" || reply.bot != bot || reply.channel != in.ChannelId ||
+		reply.parent != in.MessageId || in.ThreadRef != "t-"+reply.root {
+		return bridge.MessageEdited{}, bridge.InvalidError("The address does not identify this Thread reply.")
+	}
+	if reply.deleted || c.find(reply.parent) == nil || c.find(reply.root) == nil {
+		return bridge.MessageEdited{}, errNoMessage
+	}
+	reply.body, reply.buttons = replyBody(in.Body, in.Layout), in.Buttons
+	c.log.Info("minimal: thread reply edited", "bot", bot, "message_id", replyID, "thread_ref", in.ThreadRef,
+		"notify", false, "blocks", in.Layout != nil, "body", reply.body, "buttons", labels(reply.buttons))
+	return bridge.MessageEdited{}, nil
+}
+
+func rootBody(body string, layout *bridge.Layout) string {
+	if layout == nil || layout.Blocks == nil {
+		return body
+	}
+	return bridge.RenderBlocks(body, *layout.Blocks, renderBlock)
+}
+
+func replyBody(body string, layout *bridge.ThreadLayout) string {
+	if layout == nil {
+		return body
+	}
+	return bridge.RenderBlocks(body, layout.Blocks, renderBlock)
+}
+
+// Render simple inline labels as plain text. Use the complete CommonMark fallback for richer
+// occurrences, including those with links, and for any unfamiliar kind or format.
+func renderBlock(block bridge.StructuredBlock) (string, bool) {
+	if block.Kind != "labels" || block.Format != "inline" || block.Items == nil || len(*block.Items) != 1 ||
+		block.Caption != nil || block.Links != nil || block.Bold != nil || block.BoldNames != nil {
+		return "", false
+	}
+	item := (*block.Items)[0]
+	if item.Count != nil || item.Remaining != nil || item.Values == nil || len(*item.Values) != 1 {
+		return "", false
+	}
+	value := (*item.Values)[0]
+	if value.Links != nil || item.Name == "" || value.Value == "" ||
+		strings.Contains(item.Name+value.Value, "muster-mention:") {
+		return "", false
+	}
+	return item.Name + ": " + value.Value, true
 }
 
 func (c *chat) CheckChannel(_ context.Context, _, channelID string) (string, error) {

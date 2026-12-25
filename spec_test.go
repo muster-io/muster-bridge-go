@@ -247,6 +247,18 @@ func TestRequestsAndAnswersMatchSpec(t *testing.T) {
 		{name: "500", op: opEditMessage, method: http.MethodPatch, path: edit, body: editBody, err: broken,
 			status: 500},
 
+		{name: "200", op: opEditThreadReply, method: http.MethodPatch, path: replyEditPath, body: replyEditBody, status: 200},
+		{name: "200 blocks", op: opEditThreadReply, method: http.MethodPatch, path: replyEditPath,
+			body: withLayout(replyEditBody, `{"blocks":`+profileBlocks+`}`), status: 200},
+		{name: "400", op: opEditThreadReply, method: http.MethodPatch, path: replyEditPath, body: "{}", status: 400, invalid: true},
+		{name: "401", op: opEditThreadReply, method: http.MethodPatch, path: replyEditPath, body: replyEditBody,
+			token: "wrong", status: 401},
+		{name: "403", op: opEditThreadReply, method: http.MethodPatch, path: replyEditPath, body: replyEditBody, err: forbidden, status: 403},
+		{name: "404", op: opEditThreadReply, method: http.MethodPatch, path: replyEditPath, body: replyEditBody, err: gone, status: 404},
+		{name: "404 edit window", op: opEditThreadReply, method: http.MethodPatch, path: replyEditPath, body: replyEditBody, err: tooOld, status: 404},
+		{name: "429", op: opEditThreadReply, method: http.MethodPatch, path: replyEditPath, body: replyEditBody, err: limited, status: 429},
+		{name: "500", op: opEditThreadReply, method: http.MethodPatch, path: replyEditPath, body: replyEditBody, err: broken, status: 500},
+
 		{name: "204", op: opDeleteMessage, method: http.MethodDelete, path: edit, status: 204},
 		{name: "204 gone", op: opDeleteMessage, method: http.MethodDelete, path: edit, err: gone, status: 204},
 		{name: "401", op: opDeleteMessage, method: http.MethodDelete, path: edit, token: "wrong", status: 401},
@@ -380,6 +392,9 @@ func TestRequestsAndAnswersMatchSpec(t *testing.T) {
 			gw := &fakeGateway{}
 			b, m, _, _ := newTestBridge(t, func(c *Config) {
 				c.Store = store
+				if row.op == opEditThreadReply {
+					enableProfiles(c)
+				}
 				if row.gateway {
 					c.Roles, c.Gateway = []Role{RoleMessenger, RoleGateway}, gw
 				}
